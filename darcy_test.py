@@ -7,7 +7,7 @@ from matplotlib import pyplot as plt
 from examples.data_gen import uniform_grid_solver_scalar, sample_gaussian_field, sample_scalar_diffusion, sample_piecewise_constant_scalar_diffusion
 
 if __name__ == '__main__':
-  n, m = (256, 256)
+  n, m = (512, 512)
   a = sample_scalar_diffusion(3*n, 3*m)
   plt.imshow(np.log(a), extent=[0,2*np.pi,0,2*np.pi])
   plt.colorbar()

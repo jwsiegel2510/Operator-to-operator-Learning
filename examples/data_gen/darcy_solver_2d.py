@@ -21,9 +21,9 @@ def uniform_grid_solver_scalar(a, f, verbose=False, tol=10e-6, maxiter=None):
   returns:
     the solution (given on a grid of the same dimensions as f).
   """
-  return uniform_grid_solver_tensor(a, np.zeros_like(a), a, f, tol, verbose=verbose, maxiter=maxiter, diagonal_diffusion=True, scalar_diffusion=True)
+  return uniform_grid_solver_tensor(a, None, a, f, tol, verbose=verbose, maxiter=maxiter, scalar_diffusion=True)
 
-def uniform_grid_solver_tensor(a11, a12, a22, f, tol=10e-6, verbose=False, maxiter=None, diagonal_diffusion=False, scalar_diffusion=False):
+def uniform_grid_solver_tensor(a11, a12, a22, f, tol=10e-6, verbose=False, maxiter=None, scalar_diffusion=False):
   """Solves the Darcy equation with tensor diffusion a and forcing term f with zero boundary conditions.
      The inputs a and f are assumed to be given on a uniform grid on the square. f is taken to be a 
      trigonometric sin polynomial given by its values at a uniform grid, and a is given by its values
@@ -37,6 +37,7 @@ def uniform_grid_solver_tensor(a11, a12, a22, f, tol=10e-6, verbose=False, maxit
          scaling of f
     verbose: print per-iteration conjugate gradient diagnostics
     maxiter: conjugate gradient iteration limit; defaults to 10*n*m capped at 10000
+    scalar_diffusion: indicates whether the diagonal entries of the matrix are equal.
 
   returns:
     the solution (given on a grid of the same dimensions as f).
@@ -51,23 +52,12 @@ def uniform_grid_solver_tensor(a11, a12, a22, f, tol=10e-6, verbose=False, maxit
   if np.ndim(f) != 2 or min(np.shape(f)) < 1:
     raise ValueError("f must be a nonempty 2D interior grid")
   n, m = np.shape(f)
-  if np.shape(a11) != np.shape(a22) or np.shape(a12) != np.shape(a11):
-    raise ValueError("Coefficient arrays must share a single 2D shape")
-  for name, a in (("a11", a11), ("a12", a12), ("a22", a22), ("f", f)):
-    if not np.all(np.isfinite(a)):
-      raise ValueError(f"{name} must be finite")
-  if np.any(a11 <= 0) or np.any(a22 <= 0):
-    raise ValueError("The diagonal of the diffusion tensor must be positive")
-  if np.any(a11 * a22 - a12 * a12 <= 0):
-    raise ValueError("The diffusion tensor must be positive definite")
   if not np.isfinite(tol) or tol <= 0:
     raise ValueError("tol must be a positive finite number")
   if maxiter is None:
     maxiter = min(10*n*m, 10000)
   a11 = extend_coefficients(a11, n, m)
-  if diagonal_diffusion:
-    a12 = np.zeros_like(a11)
-  else:
+  if a12 is not None:
     a12 = extend_coefficients(a12, n, m, off_diag = True)
   if scalar_diffusion:
     a22 = a11
@@ -96,7 +86,7 @@ def uniform_grid_solver_tensor(a11, a12, a22, f, tol=10e-6, verbose=False, maxit
     if not np.isfinite(rr_new):
       raise RuntimeError("CG residual became nonfinite")
     if verbose:
-      Ar = apply_preconditioned_operator(a11, a12, a22, r, diagonal_diffusion=diagonal_diffusion)
+      Ar = apply_preconditioned_operator(a11, a12, a22, r)
       print(iter)
       print(np.mean(p * Ar), np.mean(r * Ap))
       print(np.mean(p * Ap))
@@ -136,14 +126,13 @@ def _next_fast_size(n):
         power_of_two *= 2
     return best
 
-def apply_preconditioned_operator(a11, a12, a22, u, diagonal_diffusion=False):
+def apply_preconditioned_operator(a11, a12, a22, u):
   """Applies the Darcy operator, symmetrically preconditioned by the Laplacian. The coefficients a are
      assumed to already be extended to a large enough grid by the function extend_coefficients below.
 
   args:
     a11, a12, a22: tensor diffusion coefficient
     u: iterate
-    diagonal_diffusion: tells whether the off-diagonal terms are zero (and their multiplications can be saved)
 
   returns:
     next iterate
@@ -172,7 +161,7 @@ def apply_preconditioned_operator(a11, a12, a22, u, diagonal_diffusion=False):
   grad_u1_y = np.real(np.fft.ifft2(fft_u1 * facty, norm='forward'))
 
   # Multiply the gradients with the coefficients a in real space.
-  if diagonal_diffusion:
+  if a12 is None:
     out_grad_u1_x = a11 * grad_u1_x 
     out_grad_u1_y = a22 * grad_u1_y
   else:
