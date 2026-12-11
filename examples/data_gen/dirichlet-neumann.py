@@ -38,14 +38,14 @@ def dirichlet_neumann_map(bdy_vals, a, f):
   _, facty = np.meshgrid(np.ones_like(y_factors), y_factors, indexing='ij')
 
   # Calculate the y-derivatives of the solution.
-  sol_y_der = np.fft.ifft2(facty * sol_fft)
+  sol_y_der = np.fft.ifft2(facty * sol_fft, norm='forward')
   bdy_der = extend_antisymmetrically_one_dim(bdy_vals) - sol_y_der[:,0]
 
   # Multiply by a on the boundary and project onto the sin space.
   a_ext = extend_one_dim_coefficients(a[:,0], n)
   bdy_der_ext = np.fft.ifft(extend_fft_one_dim(np.fft.fft(bdy_der, norm='forward'), _next_fast_size(4*n+7)), norm='forward')
   bdy_prod = a_ext * bdy_der_ext
-  neumann_ext = np.fft.ifft(project_fft_one_dim(np.fft.fft(bdy_prod, norm='forward'), 2*n + 2), norm='forward')
+  neumann_ext = np.real(np.fft.ifft(project_fft_one_dim(np.fft.fft(bdy_prod, norm='forward'), 2*n + 2), norm='forward'))
   return (1/2.0) * (neumann_ext[1:n+1] - neumann_ext[:n+1:-1])
 
 def prepare_darcy_rhs(bdy_vals, a):
