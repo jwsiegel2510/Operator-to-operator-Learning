@@ -9,7 +9,7 @@ import numpy as np
 
 from .darcy_solver_2d import uniform_grid_solver_scalar, uniform_grid_solver_tensor, _next_fast_size, _signed_frequencies, extend_fft, project_fft, extend_coefficients, extend_antisymmetrically
 
-def dirichlet_neumann_map(bdy_vals, a, f):
+def single_side_dirichlet_neumann_map(bdy_vals, a, f):
   """Calculates the Dirichlet-Neumann map on the square with the given diffusion coefficients.
 
    Inputs:
@@ -87,7 +87,7 @@ def prepare_darcy_rhs(bdy_vals, a):
 
   # Calculate the RHS
   out_grad_u_x = a11 * bdy_tensor_x_der
-  out_grad_u_y = a22 * bdy_tensor 
+  out_grad_u_y = -1.0 * a22 * bdy_tensor 
 
   # Return to Fourier space and calculate the divergence.
   new_fft_x = np.fft.fft2(out_grad_u_x, norm='forward')
@@ -309,4 +309,4 @@ if __name__ == '__main__':
   s = np.array([1,2,3,4,5])
   a = np.ones((10, 10))
   f = np.zeros((5, 5))
-  print(dirichlet_neumann_map(s, a, f))
+  print(single_side_dirichlet_neumann_map(s, a, f))
