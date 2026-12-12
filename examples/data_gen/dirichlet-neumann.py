@@ -148,7 +148,7 @@ def prepare_a_symmetrically(a, n):
     return transform[np.ix_(row, column)]
 
   # Introduce factors for implementing the linear decay of the tensor product factor.
-  _, lin_fact = np.meshgrid(np.ones((an)), np.linspace(1.0, -1.0, bn, endpoint=False))
+  _, lin_fact = np.meshgrid(np.ones((an)), np.linspace(1.0, -1.0, bn, endpoint=False), indexing='ij')
 
   # Calculate Fourier transforms for a and its linear product.
   a_trans = np.fft.fft2(extended_a, norm='forward')
