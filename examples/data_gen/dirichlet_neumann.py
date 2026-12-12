@@ -139,7 +139,7 @@ def prepare_a_symmetrically(a, n):
   y_lin[0] = 1.0
   y_lin[1:] = bn * bn * (1.0 / (np.pi * np.pi * ind[1:] * ind[1:])) * np.sin(np.pi * (ind[1:] / bn)) * np.sin(np.pi * (ind[1:] / bn))
 
-  y_quad[1:] = (-1.0j * bn * bn * bn / (2.0 * np.pi * np.pi * np.pi * ind[1:] * ind[1:] * ind[1:])) * (-1.0 + np.cos(2.0 * np.pi * ind[1:] / bn) + np.pi * ind[1:] * np.sin(2.0 * np.pi * ind[1:] / bn) / bn)
+  y_quad[1:] = (-1.0j * bn * bn / (np.pi * np.pi * np.pi * ind[1:] * ind[1:] * ind[1:])) * (-1.0 + np.cos(2.0 * np.pi * ind[1:] / bn) + np.pi * ind[1:] * np.sin(2.0 * np.pi * ind[1:] / bn) / bn)
 
   # Define the gather operation to more efficiently implement products.
   row = _signed_frequencies(large_n) % an
