@@ -89,10 +89,10 @@ def prepare_darcy_rhs(bdy_vals, a):
   out_grad_u_x = a11 * bdy_tensor_x_der
   out_grad_u_y = a22 * bdy_tensor 
 
-  # Return to Fourier space and calculate the negative divergence.
+  # Return to Fourier space and calculate the divergence.
   new_fft_x = np.fft.fft2(out_grad_u_x, norm='forward')
   new_fft_y = np.fft.fft2(out_grad_u_y, norm='forward')
-  out_fft = -1.0 * (factx * new_fft_x + facty * new_fft_y)
+  out_fft = factx * new_fft_x + facty * new_fft_y
 
   # Project back onto the original space of trigonometric polynomials.
   out_fft = project_fft(out_fft, 2*n + 2, 2*n + 2)
