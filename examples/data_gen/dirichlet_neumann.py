@@ -7,48 +7,55 @@
 
 import numpy as np
 
-from .darcy_solver_2d import uniform_grid_solver_scalar, uniform_grid_solver_tensor, _next_fast_size, _signed_frequencies, extend_fft, project_fft, extend_coefficients, extend_antisymmetrically
+from .darcy_solver_2d import (uniform_grid_solver_scalar, uniform_grid_solver_tensor,
+                              _next_fast_size, _signed_frequencies, extend_fft, project_fft,
+                              extend_coefficients, extend_antisymmetrically,
+                              _Backend, _backend_of, _resolve, _to_backend, gpu_available)
 
-def single_side_dirichlet_neumann_map(bdy_vals, a, f):
+def single_side_dirichlet_neumann_map(bdy_vals, a, f, device=None):
   """Calculates the Dirichlet-Neumann map on the square with the given diffusion coefficients.
 
    Inputs:
      bdy_vals: boundary values on bottom side of the square
      a: scalar darcy coefficients
      f: additional RHS
+     device: None uses a GPU when one is available, "cpu" forces the CPU, "cuda" requires a GPU
 
    Output:
      Neumann data on the bottom of the square.
   """
+  b = _resolve(device)
+  bdy_vals = b.asarray(bdy_vals)
+  a = b.asarray(a)
   n, = bdy_vals.shape
 
   # Prepare the rhs of the Darcy equation and solve.
-  rhs = prepare_darcy_rhs(bdy_vals, a)
+  rhs = prepare_darcy_rhs(bdy_vals, a, device=device)
   if f is not None:
-    rhs = rhs + f
-  sol = uniform_grid_solver_scalar(a, rhs)
+    rhs = rhs + b.asarray(f)
+  sol = uniform_grid_solver_scalar(a, rhs, device=device)
 
   # Extract the Neumann data.
   sol = extend_antisymmetrically(sol)
-  sol_fft = np.fft.fft2(sol, norm='forward')
+  sol_fft = b.fft(sol)
 
   # Set up the derivative multipliers in the x,y-directions.
   large_n, _ = sol.shape
   y_factors = np.pi * 1.0j * np.minimum(np.arange(large_n), np.arange(large_n,0,-1)) * np.where(np.arange(large_n) > np.arange(large_n,0,-1), -1.0, 1.0)
-  _, facty = np.meshgrid(np.ones_like(y_factors), y_factors, indexing='ij')
+  _, facty = b.meshgrid(_to_backend(b, np.ones_like(y_factors)), _to_backend(b, y_factors))
 
   # Calculate the y-derivatives of the solution.
-  sol_y_der = np.fft.ifft2(facty * sol_fft, norm='forward')
+  sol_y_der = b.ifft(facty * sol_fft)
   bdy_der = extend_antisymmetrically_one_dim(bdy_vals) - sol_y_der[:,0]
 
   # Multiply by a on the boundary and project onto the sin space.
   a_ext = extend_one_dim_coefficients(a[:,0], n)
-  bdy_der_ext = np.fft.ifft(extend_fft_one_dim(np.fft.fft(bdy_der, norm='forward'), _next_fast_size(4*n+7)), norm='forward')
+  bdy_der_ext = b.ifft1(extend_fft_one_dim(b.fft1(bdy_der), _next_fast_size(4*n+7)))
   bdy_prod = a_ext * bdy_der_ext
-  neumann_ext = np.real(np.fft.ifft(project_fft_one_dim(np.fft.fft(bdy_prod, norm='forward'), 2*n + 2), norm='forward'))
+  neumann_ext = b.ifft1(project_fft_one_dim(b.fft1(bdy_prod), 2*n + 2))
   return (1/2.0) * (neumann_ext[1:n+1] - neumann_ext[:n+1:-1])
 
-def prepare_darcy_rhs(bdy_vals, a):
+def prepare_darcy_rhs(bdy_vals, a, device=None):
   """The boundary values are given on one side of the square. The corresponding matching function is obtained from
      these boundary values via sin interpolation and tensor product with a linear function in the orthogonal direction.
      This function calculates the projection onto the two dimensional sin space of the Darcy operator applied to
@@ -62,24 +69,27 @@ def prepare_darcy_rhs(bdy_vals, a):
    Output:
      Projection of the Darcy operator applied to the matching function.
   """
+  b = _resolve(device) if device is not None else _backend_of(a)
+  bdy_vals = b.asarray(bdy_vals)
+  a = b.asarray(a)
   # Determine correct sizes for the grids to ensure correct products.
   n, = bdy_vals.shape
   large_n = _next_fast_size(4*n+7)
 
   # Set up the transverse part of the tensor product.
-  bdy_fft = np.fft.fft(extend_antisymmetrically_one_dim(bdy_vals), norm='forward')
-  extended_bdy_fft = np.zeros((2*n+2,2*n+2), dtype=complex)
+  bdy_fft = b.fft1(extend_antisymmetrically_one_dim(bdy_vals))
+  extended_bdy_fft = b.complex_zeros((2*n+2,2*n+2))
   extended_bdy_fft[:,0] = bdy_fft
   bdy_tensor_fft = extend_fft(extended_bdy_fft, large_n, large_n)
 
   # Set up the derivative multipliers in the x,y-directions.
   x_factors = np.pi * 1.0j * np.minimum(np.arange(large_n), np.arange(large_n,0,-1)) * np.where(np.arange(large_n) > np.arange(large_n,0,-1), -1.0, 1.0)
   y_factors = np.pi * 1.0j * np.minimum(np.arange(large_n), np.arange(large_n,0,-1)) * np.where(np.arange(large_n) > np.arange(large_n,0,-1), -1.0, 1.0)
-  factx, facty = np.meshgrid(x_factors, y_factors, indexing='ij')
+  factx, facty = b.meshgrid(_to_backend(b, x_factors), _to_backend(b, y_factors))
 
   # Apply derivative in the x-direction and move to real space.
-  bdy_tensor = np.fft.ifft2(bdy_tensor_fft, norm='forward')
-  bdy_tensor_x_der = np.fft.ifft2(bdy_tensor_fft * factx, norm='forward')
+  bdy_tensor = b.ifft(bdy_tensor_fft)
+  bdy_tensor_x_der = b.ifft(bdy_tensor_fft * factx)
 
   # Prepare diffusion coefficients for multiplication.
   a11 = prepare_a_symmetrically(a, n)
@@ -90,15 +100,15 @@ def prepare_darcy_rhs(bdy_vals, a):
   out_grad_u_y = -1.0 * a22 * bdy_tensor 
 
   # Return to Fourier space and calculate the divergence.
-  new_fft_x = np.fft.fft2(out_grad_u_x, norm='forward')
-  new_fft_y = np.fft.fft2(out_grad_u_y, norm='forward')
+  new_fft_x = b.fft(out_grad_u_x)
+  new_fft_y = b.fft(out_grad_u_y)
   out_fft = factx * new_fft_x + facty * new_fft_y
 
   # Project back onto the original space of trigonometric polynomials.
   out_fft = project_fft(out_fft, 2*n + 2, 2*n + 2)
 
   # Project onto the sin space (of antisymmetric functions on the larger grid).
-  extended_out_u = np.real(np.fft.ifft2(out_fft, norm='forward'))
+  extended_out_u = b.ifft(out_fft)
   out_u = (1.0/4.0)*(extended_out_u[1:n+1, 1:n+1] + extended_out_u[:n+1:-1, :n+1:-1] - extended_out_u[1:n+1, :n+1:-1] - extended_out_u[:n+1:-1, 1:n+1])
 
   return out_u
@@ -115,9 +125,10 @@ def prepare_a_symmetrically(a, n):
    Output:
      Projection of the diffusion coefficient times the linear part of the tensor product.
   """
+  b = _backend_of(a)
   # First extend symmetrically in x and y. Leave out the bottom row where the jump in the multiplier occurs (to be dealt with later).
   an, bn = a.shape
-  extended_a = np.zeros((2*an-2,2*bn-2))
+  extended_a = b.zeros((2*an-2,2*bn-2))
   extended_a[0:an,1:bn] = a[:, 1:]
   extended_a[an:,1:bn] = a[-2:0:-1, 1:]
   extended_a[0:an, bn:] = a[:,-2:0:-1]
@@ -145,14 +156,15 @@ def prepare_a_symmetrically(a, n):
   row = _signed_frequencies(large_n) % an
   column = _signed_frequencies(large_n) % bn
   def gather(transform):
-    return transform[np.ix_(row, column)]
+    return b.gather(transform, row, column)
 
   # Introduce factors for implementing the linear decay of the tensor product factor.
   _, lin_fact = np.meshgrid(np.ones((an)), np.linspace(1.0, -1.0, bn, endpoint=False), indexing='ij')
 
   # Calculate Fourier transforms for a and its linear product.
-  a_trans = np.fft.fft2(extended_a, norm='forward')
-  a_trans_prod = np.fft.fft2(extended_a * lin_fact, norm='forward')
+  lin_fact = _to_backend(b, lin_fact)
+  a_trans = b.fft(extended_a)
+  a_trans_prod = b.fft(extended_a * lin_fact)
 
   # Calculate the Fourier space products
   x_comp, y_comp = np.meshgrid(x_lin, y_lin, indexing='ij')
@@ -164,7 +176,7 @@ def prepare_a_symmetrically(a, n):
   fourier_out_two = fourier_out_two * gather(a_trans)
 
   # Next, we must handle the boundary part of the a's.
-  boundary_a = np.zeros((an, bn))
+  boundary_a = b.zeros((an, bn))
   an, bn = a.shape
   boundary_a[0:an, 0] = a[:, 0]
   boundary_a[an:, 0] = a[-2:0:-1, 0]
@@ -174,7 +186,7 @@ def prepare_a_symmetrically(a, n):
   y_jump[1:] = y_quad[1:] + bn * bn * (0.5j / (np.pi * np.pi * ind[1:] * ind[1:])) * np.sin(2.0 * np.pi * (ind[1:] / bn)) - 1.0j * bn / (np.pi * ind[1:])
 
   # Calculate boundary Fourier transform of the a's.
-  a_trans_boundary = np.fft.fft2(boundary_a, norm='forward')
+  a_trans_boundary = b.fft(boundary_a)
 
   # Calculate boundary Fourier space products
   x_comp, y_comp = np.meshgrid(x_lin, y_jump, indexing='ij')
@@ -187,7 +199,7 @@ def prepare_a_symmetrically(a, n):
   fourier_out = extend_fft(fourier_out, _next_fast_size(large_n), _next_fast_size(large_n))
 
   # Return a in real space.
-  return np.real(np.fft.ifft2(fourier_out, norm='forward'))
+  return b.ifft(fourier_out)
   
 def extend_antisymmetrically_one_dim(vals):
   """Extends a given one-dimensional function antisymmetrically.
@@ -198,8 +210,9 @@ def extend_antisymmetrically_one_dim(vals):
    Output:
      antisymmetrically extended function.
   """
+  b = _backend_of(vals)
   n = vals.shape[0]
-  output = np.zeros((2*n+2))
+  output = b.zeros((2*n+2))
   output[1:n+1] = vals
   output[n+2:] = -1.0 * vals[::-1]
   return output
@@ -213,8 +226,9 @@ def extend_symmetrically_one_dim(vals):
    Output:
      symmetrically extended function.
   """
+  b = _backend_of(vals)
   n = vals.shape[0]
-  output = np.zeros((2*n-2))
+  output = b.zeros((2*n-2))
   output[0:n] = vals
   output[n:] = vals[-2:0:-1]
   return output
@@ -229,7 +243,8 @@ def extend_fft_one_dim(u_fft, n):
   returns:
     extended Fourier transform
   """
-  extended_fft = np.zeros((n), dtype=complex)
+  b = _backend_of(u_fft)
+  extended_fft = b.complex_zeros((n,))
   nu = u_fft.shape[0]
 
   # Determine largest odd number less than nu.
@@ -256,7 +271,8 @@ def project_fft_one_dim(u_fft, n):
   returns:
     projected Fourier transform
   """
-  projected_fft = np.zeros((n), dtype=complex)
+  b = _backend_of(u_fft)
+  projected_fft = b.complex_zeros((n,))
 
   # Determine the smallest odd number larger than n.
   n_odd = 2 * (n // 2) + 1
@@ -293,17 +309,16 @@ def extend_one_dim_coefficients(a, n):
   out_fft = fact
 
   # Multiply the nodal_fft by the transform of a.
+  b = _backend_of(a)
   index = _signed_frequencies(n_large) % an
-  def gather(transform):
-    return transform[np.ix_(index)]
-  a_transform = np.fft.fft(a_ext, norm='forward')
-  out_fft = out_fft * gather(a_transform)
+  a_transform = b.fft1(a_ext)[b.xp.asarray(index)]
+  out_fft = _to_backend(b, out_fft) * a_transform
 
   # Extend the fft to a grid large enough for the product, with small prime factors.
   out_fft = extend_fft_one_dim(out_fft, _next_fast_size(n_large))
 
   # Return a in real space.
-  return np.real(np.fft.ifft(out_fft, norm='forward'))
+  return b.ifft1(out_fft)
   
 if __name__ == '__main__':
   s = np.array([1,2,3,4,5])

@@ -1,11 +1,120 @@
 # Author: Jonathan Siegel
 #
 # Implements solvers for the 2d darcy problem with tensor diffusion coefficient.
+#
+# Linear algebra runs on the CPU with NumPy and SciPy (whose FFTs are threaded),
+# or on a GPU with CuPy. Pass device="cpu" to force the CPU, device="cuda" to
+# require a GPU, or leave device=None to use a GPU when one is available.
 
 import numpy as np
+import scipy.fft as _scipy_fft
 from math import sqrt
 
-def uniform_grid_solver_scalar(a, f, verbose=False, tol=10e-6, maxiter=None):
+_CUPY = None
+
+def _cupy():
+  """The cupy module if it imports and a CUDA device is present, otherwise None."""
+  global _CUPY
+  if _CUPY is None:
+    try:
+      import cupy
+      _CUPY = cupy if cupy.cuda.runtime.getDeviceCount() > 0 else False
+    except Exception:
+      _CUPY = False
+  return _CUPY or None
+
+def gpu_available():
+  """True when CuPy is installed and at least one CUDA device is visible."""
+  return _cupy() is not None
+
+class _Backend:
+  """NumPy/SciPy on the CPU, or CuPy on a GPU.
+
+  Only FFTs, allocations, reductions and a few elementwise helpers differ, so
+  the numerical code is shared.  NumPy's FFT is single threaded; SciPy's
+  accepts workers, which is where the CPU speedup comes from.
+  """
+
+  def __init__(self, gpu=False, workers=-1):
+    self.gpu = bool(gpu)
+    self.xp = _cupy() if self.gpu else np
+    if self.gpu and self.xp is None:
+      raise RuntimeError("A GPU was requested but CuPy or a CUDA device is not available")
+    self.workers = workers
+
+  # -- allocation -----------------------------------------------------------
+  def asarray(self, a):
+    if self.gpu:
+      return self.xp.asarray(a, dtype=self.xp.float64)
+    return np.asarray(a, dtype=np.float64)
+
+  def zeros(self, shape, dtype=None):
+    return self.xp.zeros(shape, dtype=dtype)
+
+  def zeros_like(self, a):
+    return self.xp.zeros_like(a)
+
+  def complex_zeros(self, shape):
+    return self.xp.zeros(shape, dtype=self.xp.complex128)
+
+  # -- elementwise and reductions -------------------------------------------
+  def mean(self, a):
+    return a.mean()
+
+  def flip(self, a, axis):
+    return self.xp.flip(a, axis)
+
+  def meshgrid(self, x, y):
+    return self.xp.meshgrid(x, y, indexing='ij')
+
+  def gather(self, a, row, column):
+    """a[np.ix_(row, column)] with the index arrays moved to the device."""
+    i = self.xp.asarray(row)
+    j = self.xp.asarray(column)
+    return a[i[:, None], j[None, :]]
+
+  # -- transforms -----------------------------------------------------------
+  def fft(self, a):
+    if self.gpu:
+      return self.xp.fft.fft2(a, norm='forward')
+    return _scipy_fft.fft2(a, norm='forward', workers=self.workers)
+
+  def ifft(self, a):
+    if self.gpu:
+      return self.xp.fft.ifft2(a, norm='forward').real
+    return _scipy_fft.ifft2(a, norm='forward', workers=self.workers).real
+
+  def fft1(self, a):
+    if self.gpu:
+      return self.xp.fft.fft(a, norm='forward')
+    return _scipy_fft.fft(a, norm='forward', workers=self.workers)
+
+  def ifft1(self, a):
+    if self.gpu:
+      return self.xp.fft.ifft(a, norm='forward').real
+    return _scipy_fft.ifft(a, norm='forward', workers=self.workers).real
+
+def _to_backend(b, a):
+  """Move a plain NumPy constant onto the backend's device."""
+  return a if not b.gpu else b.xp.asarray(a)
+
+def _resolve(device):
+  """device: None uses a GPU when one is available, "cpu" forces the CPU."""
+  if device is None:
+    return _Backend(gpu=gpu_available())
+  if isinstance(device, str):
+    if device.lower() in ("cpu", "numpy"):
+      return _Backend(gpu=False)
+    if device.lower() in ("cuda", "gpu", "cupy"):
+      return _Backend(gpu=True)
+    raise ValueError('device must be None, "cpu" or "cuda"')
+  raise ValueError('device must be None, "cpu" or "cuda"')
+
+def _backend_of(a):
+  """The backend matching an existing array, without moving it."""
+  return _Backend(gpu=(_cupy() is not None and type(a).__module__.split('.')[0] == 'cupy'))
+
+def uniform_grid_solver_scalar(a, f, verbose=False, tol=10e-6, maxiter=None, device=None):
   """Solves the Darcy equation with scalar diffusion a and forcing term f with zero boundary conditions.
      The inputs a and f are assumed to be given on a uniform grid on the square. f is taken to be a 
      trigonometric sin polynomial given by its values at a uniform grid, and a is given by its values
@@ -17,20 +126,23 @@ def uniform_grid_solver_scalar(a, f, verbose=False, tol=10e-6, maxiter=None):
     verbose: print per-iteration conjugate gradient diagnostics
     tol: relative tolerance on the RMS of the preconditioned residual
     maxiter: conjugate gradient iteration limit
+    device: None uses a GPU when one is available, "cpu" forces the CPU, "cuda" requires a GPU
 
   returns:
     the solution (given on a grid of the same dimensions as f).
   """
-  return uniform_grid_solver_tensor(a, None, a, f, tol, verbose=verbose, maxiter=maxiter, scalar_diffusion=True)
+  return uniform_grid_solver_tensor(a, None, a, f, tol, verbose=verbose, maxiter=maxiter,
+                                    scalar_diffusion=True, device=device)
 
-def uniform_grid_solver_tensor(a11, a12, a22, f, tol=10e-6, verbose=False, maxiter=None, scalar_diffusion=False):
+def uniform_grid_solver_tensor(a11, a12, a22, f, tol=10e-6, verbose=False, maxiter=None,
+                               scalar_diffusion=False, device=None):
   """Solves the Darcy equation with tensor diffusion a and forcing term f with zero boundary conditions.
      The inputs a and f are assumed to be given on a uniform grid on the square. f is taken to be a 
      trigonometric sin polynomial given by its values at a uniform grid, and a is given by its values
      on a (potentially different) uniform grid via piecewise bilinear interpolation.
 
   args:
-    a11, a12, a22: tensor diffusion coefficient
+    a11, a12, a22: tensor diffusion coefficient; a12=None denotes no cross diffusion
     f: forcing term
     tol: relative tolerance on the RMS of the preconditioned residual, measured
          against its initial value, so that the result does not depend on the
@@ -38,6 +150,7 @@ def uniform_grid_solver_tensor(a11, a12, a22, f, tol=10e-6, verbose=False, maxit
     verbose: print per-iteration conjugate gradient diagnostics
     maxiter: conjugate gradient iteration limit; defaults to 10*n*m capped at 10000
     scalar_diffusion: indicates whether the diagonal entries of the matrix are equal.
+    device: None uses a GPU when one is available, "cpu" forces the CPU, "cuda" requires a GPU
 
   returns:
     the solution (given on a grid of the same dimensions as f).
@@ -47,19 +160,23 @@ def uniform_grid_solver_tensor(a11, a12, a22, f, tol=10e-6, verbose=False, maxit
       diffusion tensor is not positive definite
     RuntimeError: if conjugate gradient breaks down or does not reach the tolerance
   """
+  b = _resolve(device)
+  arrays = [a11, a12, a22, f]
+  arrays = [None if a is None else b.asarray(a) for a in arrays]
+  a11, a12, a22, f = arrays
   # Preprocess the diffusion coefficients a. Calculate their projections onto a large enough trigonometric
   # polynomial space and extend to a large enough grid to allow multiplication by elements of the Galerkin space.
-  if np.ndim(f) != 2 or min(np.shape(f)) < 1:
+  if f.ndim != 2 or min(f.shape) < 1:
     raise ValueError("f must be a nonempty 2D interior grid")
-  n, m = np.shape(f)
-  if np.shape(a11) != np.shape(a22) or (a12 is not None and np.shape(a12) != np.shape(a11)):
+  n, m = f.shape
+  if tuple(a11.shape) != tuple(a22.shape) or (a12 is not None and tuple(a12.shape) != tuple(a11.shape)):
     raise ValueError("Coefficient arrays must share a single 2D shape")
   for name, a in (("a11", a11), ("a12", a12), ("a22", a22), ("f", f)):
-    if a is not None and not np.all(np.isfinite(a)):
+    if a is not None and not bool(b.xp.isfinite(a).all()):
       raise ValueError(f"{name} must be finite")
-  if np.any(a11 <= 0) or np.any(a22 <= 0):
+  if bool((a11 <= 0).any()) or bool((a22 <= 0).any()):
     raise ValueError("The diagonal of the diffusion tensor must be positive")
-  if a12 is not None and np.any(a11 * a22 - a12 * a12 <= 0):
+  if a12 is not None and bool((a11 * a22 - a12 * a12 <= 0).any()):
     raise ValueError("The diffusion tensor must be positive definite")
   if not np.isfinite(tol) or tol <= 0:
     raise ValueError("tol must be a positive finite number")
@@ -77,34 +194,36 @@ def uniform_grid_solver_tensor(a11, a12, a22, f, tol=10e-6, verbose=False, maxit
   f = apply_inverse_square_root_laplace(f)
 
   # Implement CG on the preconditioned operator.
-  u = np.zeros_like(f)
+  u = b.zeros_like(f)
   r = f
   p = r
-  rr = np.mean(r * r)
+  rr = float(b.mean(r * r))
   target = tol * sqrt(rr)
   iter = 1
-  while (sqrt(rr) > target and iter <= maxiter):
+  residual = sqrt(rr)
+  while (residual > target and iter <= maxiter):
     Ap = apply_preconditioned_operator(a11, a12, a22, p)
-    denominator = np.mean(p * Ap)
+    denominator = float(b.mean(p * Ap))
     if not np.isfinite(denominator) or denominator <= 0:
       raise RuntimeError("CG breakdown: nonfinite residual or nonpositive curvature")
     alpha = rr / denominator
     u = u + alpha * p
     r_new = r - alpha * Ap
-    rr_new = np.mean(r_new * r_new)
+    rr_new = float(b.mean(r_new * r_new))
     if not np.isfinite(rr_new):
       raise RuntimeError("CG residual became nonfinite")
     if verbose:
       Ar = apply_preconditioned_operator(a11, a12, a22, r)
       print(iter)
-      print(np.mean(p * Ar), np.mean(r * Ap))
-      print(np.mean(p * Ap))
+      print(float(b.mean(p * Ar)), float(b.mean(r * Ap)))
+      print(denominator)
     r = r_new
     p = r + (rr_new / rr) * p
     rr = rr_new
+    residual = sqrt(rr)
     iter = iter + 1
-  if sqrt(rr) > target:
-    raise RuntimeError(f"CG did not converge in {maxiter} iterations (preconditioned residual RMS={sqrt(rr):.3e}, target={target:.3e})")
+  if residual > target:
+    raise RuntimeError(f"CG did not converge in {maxiter} iterations (preconditioned residual RMS={residual:.3e}, target={target:.3e})")
 
   # Apply square root laplace preconditioner to the solution.
   return apply_inverse_square_root_laplace(u)
@@ -135,18 +254,24 @@ def _next_fast_size(n):
         power_of_two *= 2
     return best
 
+def _signed_frequencies(n):
+    """Integer frequencies in FFT order: 0, 1, ..., -2, -1."""
+    k = np.arange(n)
+    return np.where(k <= (n - 1) // 2, k, k - n)
+
 def apply_preconditioned_operator(a11, a12, a22, u):
   """Applies the Darcy operator, symmetrically preconditioned by the Laplacian. The coefficients a are
      assumed to already be extended to a large enough grid by the function extend_coefficients below.
 
   args:
-    a11, a12, a22: tensor diffusion coefficient
+    a11, a12, a22: tensor diffusion coefficient, already extended; a12=None means no cross term
     u: iterate
 
   returns:
     next iterate
   """
-  n, m = np.shape(u)
+  b = _backend_of(u)
+  n, m = u.shape
 
   # Apply right preconditioner matrix.
   u1 = apply_inverse_square_root_laplace(u)
@@ -155,7 +280,7 @@ def apply_preconditioned_operator(a11, a12, a22, u):
   extended_grid_u1 = extend_antisymmetrically(u1)
 
   # Evaluate the Fourier transform and extend to a large enough grid to allow multiplication.
-  fft_u1 = np.fft.fft2(extended_grid_u1, norm='forward')
+  fft_u1 = b.fft(extended_grid_u1)
 
   large_n = _next_fast_size(4*n + 7)
   large_m = _next_fast_size(4*m + 7)
@@ -165,37 +290,36 @@ def apply_preconditioned_operator(a11, a12, a22, u):
   # Calculate the gradient of the extended u1 and move to real space.
   x_factors = np.pi * 1.0j * np.minimum(np.arange(large_n), np.arange(large_n,0,-1)) * np.where(np.arange(large_n) > np.arange(large_n,0,-1), -1.0, 1.0)
   y_factors = np.pi * 1.0j * np.minimum(np.arange(large_m), np.arange(large_m,0,-1)) * np.where(np.arange(large_m) > np.arange(large_m,0,-1), -1.0, 1.0)
-  factx, facty = np.meshgrid(x_factors, y_factors, indexing='ij') 
-  grad_u1_x = np.real(np.fft.ifft2(fft_u1 * factx, norm='forward'))
-  grad_u1_y = np.real(np.fft.ifft2(fft_u1 * facty, norm='forward'))
+  factx, facty = b.meshgrid(_to_backend(b, x_factors), _to_backend(b, y_factors))
+  grad_u1_x = b.ifft(fft_u1 * factx)
+  grad_u1_y = b.ifft(fft_u1 * facty)
 
   # Multiply the gradients with the coefficients a in real space.
   if a12 is None:
-    out_grad_u1_x = a11 * grad_u1_x 
+    out_grad_u1_x = a11 * grad_u1_x
     out_grad_u1_y = a22 * grad_u1_y
   else:
-    out_grad_u1_x = a11 * grad_u1_x + a12 * grad_u1_y 
+    out_grad_u1_x = a11 * grad_u1_x + a12 * grad_u1_y
     out_grad_u1_y = a12 * grad_u1_x + a22 * grad_u1_y
-  
+
   # Return to Fourier space and calculate the negative divergence.
-  new_fft_x = np.fft.fft2(out_grad_u1_x, norm='forward')
-  new_fft_y = np.fft.fft2(out_grad_u1_y, norm='forward')
+  new_fft_x = b.fft(out_grad_u1_x)
+  new_fft_y = b.fft(out_grad_u1_y)
   out_fft = -1.0 * (factx * new_fft_x + facty * new_fft_y)
 
   # Project back onto the original space of trigonometric polynomials.
   out_fft = project_fft(out_fft, 2*n + 2, 2*m + 2)
-  
+
   # Project onto the sin space (of antisymmetric functions on the larger grid).
-  extended_out_u = np.real(np.fft.ifft2(out_fft, norm='forward'))
-  out_u = (1.0/4.0)*(extended_out_u[1:n+1, 1:m+1] + extended_out_u[:n+1:-1, :m+1:-1] - extended_out_u[1:n+1, :m+1:-1] - extended_out_u[:n+1:-1, 1:m+1])
+  extended_out_u = b.ifft(out_fft)
+  pp = extended_out_u[1:n+1, 1:m+1]
+  nn = b.flip(b.flip(extended_out_u[n+2:, m+2:], 0), 1)
+  pn = b.flip(extended_out_u[1:n+1, m+2:], 1)
+  npart = b.flip(extended_out_u[n+2:, 1:m+1], 0)
+  out_u = 0.25 * (pp + nn - pn - npart)
 
   # Apply other half of Laplace preconditioner.
   return apply_inverse_square_root_laplace(out_u)
-
-def _signed_frequencies(n):
-    """Integer frequencies in FFT order: 0, 1, ..., -2, -1."""
-    k = np.arange(n)
-    return np.where(k <= (n - 1) // 2, k, k - n)
 
 def extend_coefficients(a, n, m, off_diag = False):
   """Given input coefficients which are piecewise bilinear on a given grid, calculates the
@@ -212,57 +336,45 @@ def extend_coefficients(a, n, m, off_diag = False):
   returns:
     extended coefficient a in real space.
   """
+  b = _backend_of(a)
   a_ext = extend_symmetrically(a)
   if off_diag:
     a_ext = extend_antisymmetrically(a[1:-1,1:-1])
-  a_n, a_m = np.shape(a_ext)
+  a_n, a_m = a_ext.shape
 
   # Set the frequency cutoff. This is large enough to ensure exact multiplication by a product of Galerkin functions.
   n_large = 4 * n + 7
   m_large = 4 * m + 7
 
   # Construct Fourier coefficients of the bilinear nodal function.
-  x_ind = np.minimum(np.arange(n_large), np.arange(n_large,0,-1)) * np.where(np.arange(n_large) > np.arange(n_large,0,-1), -1.0, 1.0)
-  y_ind = np.minimum(np.arange(m_large), np.arange(m_large,0,-1)) * np.where(np.arange(m_large) > np.arange(m_large,0,-1), -1.0, 1.0)
+  def indices(N):
+    i = np.minimum(np.arange(N), np.arange(N,0,-1))
+    return i * np.where(np.arange(N) > np.arange(N,0,-1), -1.0, 1.0)
+  x_ind, y_ind = indices(n_large), indices(m_large)
 
-  x_fact = np.zeros_like(x_ind, dtype=complex)
-  x_fact[0] = 1.0
-  x_fact[1:] = a_n * a_n * (1.0 / (np.pi * np.pi * x_ind[1:] * x_ind[1:])) * np.sin(np.pi * (x_ind[1:] / a_n)) * np.sin(np.pi * (x_ind[1:] / a_n))
+  def hat(ind, size):
+    out = np.zeros_like(ind, dtype=complex)
+    out[0] = 1.0
+    out[1:] = size * size * (1.0 / (np.pi * np.pi * ind[1:] * ind[1:])) * np.sin(np.pi * (ind[1:] / size)) * np.sin(np.pi * (ind[1:] / size))
+    return out
 
-  y_fact = np.zeros_like(y_ind, dtype=complex)
-  y_fact[0] = 1.0
-  y_fact[1:] = a_m * a_m * (1.0 / (np.pi * np.pi * y_ind[1:] * y_ind[1:])) * np.sin(np.pi * (y_ind[1:] / a_m)) * np.sin(np.pi * (y_ind[1:] / a_m))
-
-  x_comp, y_comp = np.meshgrid(x_fact, y_fact, indexing='ij')
-  out_fft = x_comp * y_comp
-
-  # Multiply the nodal_fft by the transform of a. Each output frequency takes the
-  # coefficient spectrum at the same signed frequency reduced modulo the coefficient
-  # grid, so the whole multiplication is one gather rather than a nested loop over
-  # frequencies. This relies on n_large and m_large being odd, which 4*n+7 and 4*m+7
-  # always are: for an even size the Nyquist index would be reached from both sides.
-  row = _signed_frequencies(n_large) % a_n
-  column = _signed_frequencies(m_large) % a_m
-  def gather(transform):
-    return transform[np.ix_(row, column)]
-  a_transform = np.fft.fft2(a_ext, norm='forward')
-  out_fft = out_fft * gather(a_transform)
+  x_fact, y_fact = hat(x_ind, a_n), hat(y_ind, a_m)
 
   # For the off diagonal entries the boundary values must be handled specially in order to ensure precise antisymmetry.
   if off_diag:
-    horizontal_ext = np.zeros_like(a_ext)
+    horizontal_ext = b.zeros_like(a_ext)
     horizontal_ext[0,1:a_m // 2] = a[0,1:-1]
     horizontal_ext[0,a_m // 2 + 1:] = -1.0 * a[0,-2:0:-1]
     horizontal_ext[a_n // 2, 1:a_m // 2] = -1.0 * a[-1,1:-1]
     horizontal_ext[a_n // 2, a_m // 2 + 1:] = 1.0 * a[-1,-2:0:-1]
 
-    vertical_ext = np.zeros_like(a_ext)
+    vertical_ext = b.zeros_like(a_ext)
     vertical_ext[1:a_n // 2, 0] = a[1:-1,0]
     vertical_ext[a_n // 2 + 1:, 0] = -1.0 * a[-2:0:-1,0]
     vertical_ext[1:a_n // 2, a_m // 2] = -1.0 * a[1:-1,-1]
     vertical_ext[a_n // 2 + 1:, a_m // 2] = 1.0 * a[-2:0:-1,-1]
 
-    corner_ext = np.zeros_like(a_ext)
+    corner_ext = b.zeros_like(a_ext)
     corner_ext[0,0] = a[0,0]
     corner_ext[0, a_m // 2] = -1.0 * a[0, -1]
     corner_ext[a_n // 2, 0] = -1.0 * a[-1,0]
@@ -274,26 +386,39 @@ def extend_coefficients(a, n, m, off_diag = False):
     y_boundary = np.zeros_like(y_ind, dtype=complex)
     y_boundary[1:] = a_m * a_m * (0.5j / (np.pi * np.pi * y_ind[1:] * y_ind[1:])) * np.sin(2.0 * np.pi * (y_ind[1:] / a_m)) - 1.0j * a_m / (np.pi * y_ind[1:])
 
-    x_horiz, y_horiz = np.meshgrid(x_boundary, y_fact, indexing='ij')
+    x_horiz, y_horiz = b.meshgrid(_to_backend(b, x_boundary), _to_backend(b, y_fact))
     horiz_fft = x_horiz * y_horiz
-    x_vert, y_vert = np.meshgrid(x_fact, y_boundary, indexing='ij')
+    x_vert, y_vert = b.meshgrid(_to_backend(b, x_fact), _to_backend(b, y_boundary))
     vert_fft = x_vert * y_vert
-    x_corner, y_corner = np.meshgrid(x_boundary, y_boundary, indexing='ij')
+    x_corner, y_corner = b.meshgrid(_to_backend(b, x_boundary), _to_backend(b, y_boundary))
     corner_fft = x_corner * y_corner
 
-    horiz_transform = np.fft.fft2(horizontal_ext, norm='forward')
-    vert_transform = np.fft.fft2(vertical_ext, norm='forward')
-    corner_transform = np.fft.fft2(corner_ext, norm='forward')
-    
-    out_fft = out_fft + horiz_fft * gather(horiz_transform)
-    out_fft = out_fft + vert_fft * gather(vert_transform)
-    out_fft = out_fft + corner_fft * gather(corner_transform)
+    horiz_transform = b.fft(horizontal_ext)
+    vert_transform = b.fft(vertical_ext)
+    corner_transform = b.fft(corner_ext)
+
+  x_comp, y_comp = b.meshgrid(_to_backend(b, x_fact), _to_backend(b, y_fact))
+  out_fft = x_comp * y_comp
+
+  # Multiply the nodal_fft by the transform of a. Each output frequency takes the
+  # coefficient spectrum at the same signed frequency reduced modulo the coefficient
+  # grid, so the whole multiplication is one gather rather than a nested loop over
+  # frequencies. This relies on n_large and m_large being odd, which 4*n+7 and 4*m+7
+  # always are: for an even size the Nyquist index would be reached from both sides.
+  row = _signed_frequencies(n_large) % a_n
+  column = _signed_frequencies(m_large) % a_m
+
+  out_fft = out_fft * b.gather(b.fft(a_ext), row, column)
+  if off_diag:
+    out_fft = out_fft + horiz_fft * b.gather(horiz_transform, row, column)
+    out_fft = out_fft + vert_fft * b.gather(vert_transform, row, column)
+    out_fft = out_fft + corner_fft * b.gather(corner_transform, row, column)
 
   # Extend the fft to a grid large enough for the product, with small prime factors.
   out_fft = extend_fft(out_fft, _next_fast_size(n_large), _next_fast_size(m_large))
 
   # Return a in real space.
-  return np.real(np.fft.ifft2(out_fft, norm='forward'))
+  return b.ifft(out_fft)
 
 def extend_symmetrically(a):
   """Extends the input symmetrically and periodically.
@@ -304,8 +429,9 @@ def extend_symmetrically(a):
   returns:
     extended input
   """
-  n, m = np.shape(a)
-  extended_a = np.zeros((2*n - 2, 2*m - 2))
+  b = _backend_of(a)
+  n, m = a.shape
+  extended_a = b.zeros((2*n - 2, 2*m - 2))
   extended_a[0:n, 0:m] = a
   extended_a[0:n, m:2*m - 2] = a[:, -2:0:-1]
   extended_a[n:2*n-2, 0:m] = a[-2:0:-1, :]
@@ -322,15 +448,13 @@ def extend_antisymmetrically(u):
   returns:
     extended input
   """
-  n, m = np.shape(u)
-  extended_u = np.zeros((2*n+2, 2*m+2))
+  b = _backend_of(u)
+  n, m = u.shape
+  extended_u = b.zeros((2*n+2, 2*m+2))
   extended_u[1:n+1, 1:m+1] = u
   extended_u[n+2:2*n+2, 1:m+1] = -1.0 * u[::-1 ,:]
   extended_u[1:n+1, m+2:2*m+2] = -1.0 * u[:, ::-1]
   extended_u[n+2:2*n+2, m+2:2*m+2] = u[::-1, ::-1]
-
-  # print(extended_u)
-  # print(np.fft.fft2(extended_u))
 
   return extended_u
 
@@ -345,8 +469,9 @@ def extend_fft(u_fft, n, m):
   returns:
     extended Fourier transform on a grid of size n x m.
   """
-  extended_fft = np.zeros((n, m), dtype=complex)
-  n_u, m_u = np.shape(u_fft)
+  b = _backend_of(u_fft)
+  extended_fft = b.complex_zeros((n, m))
+  n_u, m_u = u_fft.shape
 
   # Determine largest odd numbers less than n_u and m_u.
   n_odd = 2 * ((n_u-1)//2) + 1
@@ -385,7 +510,8 @@ def project_fft(u_fft, n, m):
   returns:
     Projected Fourier transform on a grid of size n x m.
   """
-  projected_fft = np.zeros((n, m), dtype=complex)
+  b = _backend_of(u_fft)
+  projected_fft = b.complex_zeros((n, m))
   
   # Determine the smallest odd numbers larger than n and m.
   n_odd = 2 * (n // 2) + 1
@@ -408,23 +534,24 @@ def apply_inverse_square_root_laplace(u):
   returns:
     square root of the inverse Laplace operator applied to u.
   """
-  n, m = np.shape(u)
+  b = _backend_of(u)
+  n, m = u.shape
 
   # Extend u antisymmetrically using the zero boundary conditions.
   extended_grid = extend_antisymmetrically(u)
   
   # Evaluate the Fourier transform and apply the appropriate multiplier. Since the multiplier is symmetric
   # no extension to an odd grid is necessary.
-  fourier_transform = np.fft.fft2(extended_grid)
+  fourier_transform = b.fft(extended_grid)
   x_factors = np.minimum(np.arange(2*n+2), np.arange(2*n+2,0,-1))
   y_factors = np.minimum(np.arange(2*m+2), np.arange(2*m+2,0,-1))
-  xf, yf = np.meshgrid(x_factors, y_factors, indexing='ij')
-  scaling_factors = np.pi * np.sqrt(xf * xf + yf * yf)
+  xf, yf = b.meshgrid(_to_backend(b, x_factors), _to_backend(b, y_factors))
+  scaling_factors = np.pi * b.xp.sqrt(xf * xf + yf * yf)
   fourier_transform[1:, 1:] = fourier_transform[1:, 1:] / scaling_factors[1:, 1:]
 
   # Invert the Fourier transform and extract the function.
-  inverse_transform = np.fft.ifft2(fourier_transform)
-  return np.real(inverse_transform[1:n+1, 1:m+1])
+  inverse_transform = b.ifft(fourier_transform)
+  return inverse_transform[1:n+1, 1:m+1]
 
 if __name__ == '__main__':
   n, m = (512, 512)
