@@ -15,6 +15,12 @@ from .darcy_solver_2d import (uniform_grid_solver_scalar, uniform_grid_solver_te
 def single_side_dirichlet_neumann_map(bdy_vals, a, f, device=None):
   """Calculates the Dirichlet-Neumann map on the square with the given diffusion coefficients.
 
+   The conormal derivative is computed weakly: against the boundary sine basis
+   sin(k pi x), it equals the energy pairing a(u_h, (1-y) sin(k pi x)) minus
+   (f, (1-y) sin(k pi x)), with u_h the Galerkin solution. The returned values are
+   the nodal values on the interior boundary grid of the L2 projection of that flux
+   onto the sine space.
+
    Inputs:
      bdy_vals: boundary values on bottom side of the square
      a: scalar darcy coefficients
@@ -28,32 +34,105 @@ def single_side_dirichlet_neumann_map(bdy_vals, a, f, device=None):
   bdy_vals = b.asarray(bdy_vals)
   a = b.asarray(a)
   n, = bdy_vals.shape
+  f = None if f is None else b.asarray(f)
 
-  # Prepare the rhs of the Darcy equation and solve.
+  # Prepare the rhs of the Darcy equation and solve for the interior correction.
   rhs = prepare_darcy_rhs(bdy_vals, a, device=device)
   if f is not None:
-    rhs = rhs + b.asarray(f)
+    rhs = rhs + f
   sol = uniform_grid_solver_scalar(a, rhs, device=device)
 
-  # Extract the Neumann data.
-  sol = extend_antisymmetrically(sol)
-  sol_fft = b.fft(sol)
+  # Sine transform between nodal values and sine coefficients on the interior grid.
+  x = np.arange(1, n + 1) / (n + 1)
+  transform = _to_backend(b, (2.0 / (n + 1)) * np.sin(np.pi * np.outer(x, np.arange(1, n + 1))))
+  g_coeff = transform @ bdy_vals
+  v_coeff = transform @ sol @ transform
 
-  # Set up the derivative multipliers in the x,y-directions.
-  large_n, _ = sol.shape
-  y_factors = np.pi * 1.0j * np.minimum(np.arange(large_n), np.arange(large_n,0,-1)) * np.where(np.arange(large_n) > np.arange(large_n,0,-1), -1.0, 1.0)
-  _, facty = b.meshgrid(_to_backend(b, np.ones_like(y_factors)), _to_backend(b, y_factors))
+  # Fourier moments of the piecewise bilinear coefficient a against the cell hats:
+  # X (x-direction), Yc (cos in y), Ys ((1-y) sin in y).
+  cells = n + 1
+  X = [_to_backend(b, m) for m in _cell_trig_moments(n, np.arange(2 * n + 1), np.cos)]
+  Yc = [_to_backend(b, m) for m in _cell_trig_moments(n, np.arange(n + 1), np.cos)]
+  Ys = [_to_backend(b, m) for m in _cell_trig_moments(n, np.arange(n + 1), np.sin, weight=lambda y: 1.0 - y)]
+  B0 = _contract_moments(a, X, Yc, b)  # int a cos(m pi x) cos(l pi y)
+  B1 = _contract_moments(a, X, Ys, b)  # int a (1-y) cos(m pi x) sin(l pi y)
+  W2 = [_to_backend(b, m[:, 0]) for m in _cell_trig_moments(n, [0], np.cos, weight=lambda y: (1.0 - y) ** 2)]
+  A2 = b.zeros((2 * n + 1,))
+  for p in range(2):
+    for q in range(2):
+      A2 = A2 + X[p].T @ a[p:p + cells, q:q + cells] @ W2[q]
 
-  # Calculate the y-derivatives of the solution.
-  sol_y_der = b.ifft(facty * sol_fft)
-  bdy_der = extend_antisymmetrically_one_dim(bdy_vals) - sol_y_der[:,0]
+  # Assemble the weak conormal flux against sin(i pi x) (i = 1..n).
+  i = _to_backend(b, np.arange(1, n + 1, dtype=float))
+  diff = _to_backend(b, np.abs(np.arange(1, n + 1)[:, None] - np.arange(1, n + 1)[None, :]))
+  total = _to_backend(b, np.arange(1, n + 1)[:, None] + np.arange(1, n + 1)[None, :])
+  column = _to_backend(b, np.broadcast_to(np.arange(n)[None, :], (n, n)))
 
-  # Multiply by a on the boundary and project onto the sin space.
-  a_ext = extend_one_dim_coefficients(a[:,0], n)
-  bdy_der_ext = b.ifft1(extend_fft_one_dim(b.fft1(bdy_der), _next_fast_size(4*n+7)))
-  bdy_prod = a_ext * bdy_der_ext
-  neumann_ext = b.ifft1(project_fft_one_dim(b.fft1(bdy_prod), 2*n + 2))
-  return (1/2.0) * (neumann_ext[1:n+1] - neumann_ext[:n+1:-1])
+  # Lift-lift term a((1-y) g, (1-y) sin(i pi x)).
+  A0 = B0[:, 0]
+  F2 = 0.5 * (A2[diff] + A2[total])
+  F0 = 0.5 * (A0[diff] - A0[total])
+  flux = ((np.pi ** 2) * i[:, None] * i[None, :] * F2 + F0) @ g_coeff
+
+  # Interior correction terms a(v, (1-y) sin(i pi x)), v = sum_k,l v_coeff[k,l] sin(k pi x) sin(l pi y).
+  Z1 = B1[:, 1:] @ (i[:, None] * v_coeff).T
+  flux = flux + 0.5 * np.pi ** 2 * i * (Z1[diff, column].sum(axis=1) + Z1[total, column].sum(axis=1))
+  Z0 = B0[:, 1:] @ (v_coeff * i[None, :]).T
+  flux = flux - 0.5 * np.pi * (Z0[diff, column].sum(axis=1) - Z0[total, column].sum(axis=1))
+
+  # Forcing term (f, (1-y) sin(i pi x)).
+  if f is not None:
+    f_coeff = transform @ f @ transform
+    flux = flux - (0.5 / np.pi) * (f_coeff @ (1.0 / i))
+
+  # Return the nodal values of the boundary flux, projected onto the sine space.
+  return (n + 1) * (transform @ flux)
+
+def _cell_trig_moments(n, frequencies, trig, weight=None, points=16):
+  """Integrals of the linear nodal hats on each coefficient cell against trig(k pi t) times a weight.
+
+   The coefficient grid has n+2 nodes, hence n+1 cells on [0,1]. Gauss-Legendre
+   quadrature on each cell is exact for the linear hat times the weight and the
+   trigonometric polynomial (points resolves the highest frequency used by the map).
+
+   Inputs:
+     n: number of interior grid points
+     frequencies: integer wave numbers k of trig(k pi t)
+     trig: np.cos or np.sin
+     weight: optional function of the cell quadrature coordinates
+     points: number of Gauss-Legendre points per cell
+
+   Output:
+     two arrays of shape (n+1, len(frequencies)) holding the integrals against the
+     left and right linear hats of each cell.
+  """
+  nodes, weights = np.polynomial.legendre.leggauss(points)
+  t = 0.5 * (nodes + 1.0)
+  weights = 0.5 * weights
+  cells = n + 1
+  wave = np.pi * np.asarray(frequencies, dtype=float)
+  left = np.zeros((cells, wave.size))
+  right = np.zeros((cells, wave.size))
+  chunk = max(1, min(cells, 200000 // (points * max(1, wave.size))))
+  for start in range(0, cells, chunk):
+    stop = min(start + chunk, cells)
+    y = (np.arange(start, stop)[:, None] + t[None, :]) / cells
+    basis = trig(y[:, :, None] * wave[None, None, :])
+    w = weights[None, :] / cells
+    if weight is not None:
+      w = w * weight(y)
+    left[start:stop] = (basis * (w * (1.0 - t)[None, :])[:, :, None]).sum(axis=1)
+    right[start:stop] = (basis * (w * t[None, :])[:, :, None]).sum(axis=1)
+  return left, right
+
+def _contract_moments(a, X, Y, b):
+  """Contracts piecewise bilinear coefficients with cell moments in x and y."""
+  cells = X[0].shape[0]
+  out = b.zeros((X[0].shape[1], Y[0].shape[1]))
+  for p in range(2):
+    for q in range(2):
+      out = out + X[p].T @ a[p:p + cells, q:q + cells] @ Y[q]
+  return out
 
 def prepare_darcy_rhs(bdy_vals, a, device=None):
   """The boundary values are given on one side of the square. The corresponding matching function is obtained from
@@ -217,109 +296,6 @@ def extend_antisymmetrically_one_dim(vals):
   output[n+2:] = -1.0 * vals[::-1]
   return output
 
-def extend_symmetrically_one_dim(vals):
-  """Extends a given one-dimensional function symmetrically.
-
-   Inputs:
-     vals
-
-   Output:
-     symmetrically extended function.
-  """
-  b = _backend_of(vals)
-  n = vals.shape[0]
-  output = b.zeros((2*n-2))
-  output[0:n] = vals
-  output[n:] = vals[-2:0:-1]
-  return output
-
-def extend_fft_one_dim(u_fft, n):
-  """Performs an extension in Fourier space in one dimension. Required for multiplication on the boundary.
-
-  args:
-    u_fft: input Fourier transform
-    n: output dimension
-
-  returns:
-    extended Fourier transform
-  """
-  b = _backend_of(u_fft)
-  extended_fft = b.complex_zeros((n,))
-  nu = u_fft.shape[0]
-
-  # Determine largest odd number less than nu.
-  n_odd = 2 * ((nu-1)//2) + 1
-
-  # Fill in all of the Fourier modes except the potential middle frequency.
-  extended_fft[0:n_odd // 2 + 1] += u_fft[0:n_odd // 2 + 1]
-  extended_fft[:-(n_odd // 2)-1:-1] += u_fft[:-(n_odd // 2)-1:-1]
-
-  # Split the middle Nyquist frequency.
-  if nu % 2 == 0:
-    extended_fft[nu // 2] += 0.5 * u_fft[nu//2]
-    extended_fft[-(nu // 2)] += 0.5 * u_fft[nu//2]
-
-  return extended_fft
-
-def project_fft_one_dim(u_fft, n):
-  """Performs a projection in Fourier space in one dimension. Required for multiplication on the boundary.
-
-  args:
-    u_fft: input Fourier transform
-    n: output dimension
-
-  returns:
-    projected Fourier transform
-  """
-  b = _backend_of(u_fft)
-  projected_fft = b.complex_zeros((n,))
-
-  # Determine the smallest odd number larger than n.
-  n_odd = 2 * (n // 2) + 1
-
-  # Fill in the frequencies. For even n, the middle frequency is hit twice.
-  projected_fft[0:n_odd // 2 + 1] += u_fft[0:n_odd // 2 + 1]
-  projected_fft[:-(n_odd // 2)-1:-1] += u_fft[:-(n_odd // 2)-1:-1]
-
-  return projected_fft
-
-def extend_one_dim_coefficients(a, n):
-  """Extends the diffusion coefficients in one dimension. This is required to multiply by the diffusion coefficient
-     in order to calculate the correct Neumann data.
-
-  args:
-    a: input
-    n: size of the solution grid.
-
-  returns:
-    extended coefficient a in real space.
-  """
-  a_ext = extend_symmetrically_one_dim(a)
-  an = a_ext.shape[0]
-
-  # Set the frequency cutoff.
-  n_large = 4 * n + 7
-
-  # Construct Fourier coefficients of the bilinear nodal function.
-  ind = np.minimum(np.arange(n_large), np.arange(n_large,0,-1)) * np.where(np.arange(n_large) > np.arange(n_large,0,-1), -1.0, 1.0)
-  fact = np.zeros_like(ind, dtype=complex)
-  fact[0] = 1.0
-  fact[1:] = an * an * (1.0 / (np.pi * np.pi * ind[1:] * ind[1:])) * np.sin(np.pi * (ind[1:] / an)) * np.sin(np.pi * (ind[1:] / an))
-
-  out_fft = fact
-
-  # Multiply the nodal_fft by the transform of a.
-  b = _backend_of(a)
-  index = _signed_frequencies(n_large) % an
-  a_transform = b.fft1(a_ext)[b.xp.asarray(index)]
-  out_fft = _to_backend(b, out_fft) * a_transform
-
-  # Extend the fft to a grid large enough for the product, with small prime factors.
-  out_fft = extend_fft_one_dim(out_fft, _next_fast_size(n_large))
-
-  # Return a in real space.
-  return b.ifft1(out_fft)
-  
 if __name__ == '__main__':
   s = np.array([1,2,3,4,5])
   a = np.ones((10, 10))

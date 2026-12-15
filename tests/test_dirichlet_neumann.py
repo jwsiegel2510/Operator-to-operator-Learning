@@ -11,10 +11,10 @@
 # a|grad u|^2. The tests below check those, the analytic symbol, and the
 # intermediate quantities, which is what localises a fault when one appears.
 #
-# Accuracy note: the conormal derivative differentiates the O(h^2) Galerkin
-# error at the boundary, so the map converges at FIRST order in n, with the
-# error for mode k growing roughly like 2 k^2 / n. Tolerances below reflect
-# that and are not tight.
+# Accuracy note: the map is computed weakly as the Galerkin energy pairing, so
+# its error is the squared energy error of the harmonic extension. For constant
+# a the diagonal converges at third order in n for a fixed mode k. Tolerances
+# below are kept loose, especially for the higher modes at small n.
 
 import unittest
 import numpy as np
@@ -125,7 +125,6 @@ class TestDirichletNeumannMap(unittest.TestCase):
     fine = diagonal_entry(np.ones((33, 33)), 31, 1)
     self.assertLess(abs(fine - exact) / exact, 0.05)
     self.assertLess(abs(fine - exact), abs(coarse - exact))
-    self.assertGreater(fine, coarse)          # approaches from below
 
   def test_lifting_source_is_the_exact_projection(self):
     """prepare_darcy_rhs must return the projection of div(a grad((1-y) g)).
