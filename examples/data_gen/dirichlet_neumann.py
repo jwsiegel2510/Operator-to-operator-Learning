@@ -17,9 +17,11 @@ def single_side_dirichlet_neumann_map(bdy_vals, a, f, device=None):
 
    The conormal derivative is computed weakly: against the boundary sine basis
    sin(k pi x), it equals the energy pairing a(u_h, (1-y) sin(k pi x)) minus
-   (f, (1-y) sin(k pi x)), with u_h the Galerkin solution. The returned values are
-   the nodal values on the interior boundary grid of the L2 projection of that flux
-   onto the sine space.
+   (f, (1-y) sin(k pi x)), with u_h the Galerkin solution. The pairing is
+   evaluated in Fourier space: the gradients and the coefficient factors are
+   multiplied on the padded grid and the Fourier coefficients in x are read off
+   by FFTs. The returned values are the nodal values on the interior boundary
+   grid of the L2 projection of that flux onto the sine space.
 
    Inputs:
      bdy_vals: boundary values on bottom side of the square
@@ -36,117 +38,73 @@ def single_side_dirichlet_neumann_map(bdy_vals, a, f, device=None):
   n, = bdy_vals.shape
   f = None if f is None else b.asarray(f)
 
-  # Prepare the rhs of the Darcy equation and solve for the interior correction.
-  rhs = prepare_darcy_rhs(bdy_vals, a, device=device)
+  # Solve for the interior correction, reusing the lifting and coefficient
+  # representations already assembled for its right hand side.
+  rhs, bdy_tensor, bdy_tensor_x_der, a1, a0, x_factors = _lifting_terms(bdy_vals, a, device)
   if f is not None:
     rhs = rhs + f
   sol = uniform_grid_solver_scalar(a, rhs, device=device)
 
-  # Sine transform between nodal values and sine coefficients on the interior grid.
-  x = np.arange(1, n + 1) / (n + 1)
-  transform = _to_backend(b, (2.0 / (n + 1)) * np.sin(np.pi * np.outer(x, np.arange(1, n + 1))))
-  g_coeff = transform @ bdy_vals
-  v_coeff = transform @ sol @ transform
+  # Derivatives of the interior correction on the padded grid.
+  large_n = x_factors.shape[0]
+  sol_fft = extend_fft(b.fft(extend_antisymmetrically(sol)), large_n, large_n)
+  factors = _to_backend(b, x_factors)
+  sol_x_der = b.ifft(sol_fft * factors[:, None])
+  sol_y_der = b.ifft(sol_fft * factors[None, :])
 
-  # Fourier moments of the piecewise bilinear coefficient a against the cell hats:
-  # X (x-direction), Yc (cos in y), Ys ((1-y) sin in y).
-  cells = n + 1
-  X = [_to_backend(b, m) for m in _cell_trig_moments(n, np.arange(2 * n + 1), np.cos)]
-  Yc = [_to_backend(b, m) for m in _cell_trig_moments(n, np.arange(n + 1), np.cos)]
-  Ys = [_to_backend(b, m) for m in _cell_trig_moments(n, np.arange(n + 1), np.sin, weight=lambda y: 1.0 - y)]
-  B0 = _contract_moments(a, X, Yc, b)  # int a cos(m pi x) cos(l pi y)
-  B1 = _contract_moments(a, X, Ys, b)  # int a (1-y) cos(m pi x) sin(l pi y)
-  W2 = [_to_backend(b, m[:, 0]) for m in _cell_trig_moments(n, [0], np.cos, weight=lambda y: (1.0 - y) ** 2)]
-  A2 = b.zeros((2 * n + 1,))
-  for p in range(2):
-    for q in range(2):
-      A2 = A2 + X[p].T @ a[p:p + cells, q:q + cells] @ W2[q]
+  # y-average of a(x,y) (1-y)^2: nodal values at the x nodes of the coefficient grid.
+  grid = 2*n + 2
+  nodes = a @ _to_backend(b, _ramp_squared_weights(n))
+  a2_ext = b.xp.concatenate((nodes, nodes[-2:0:-1]))
+  signed = _signed_frequencies(large_n)
+  hat = np.zeros(large_n, dtype=complex)
+  hat[0] = 1.0
+  nz = signed != 0
+  hat[nz] = (grid * grid / (np.pi * np.pi * signed[nz].astype(float) ** 2)
+             * np.sin(np.pi * signed[nz] / grid) ** 2)
+  a2_coeff = _to_backend(b, hat) * b.fft1(a2_ext)[_to_backend(b, signed % grid)]
+  a2_bar = b.ifft1(a2_coeff)
 
-  # Assemble the weak conormal flux against sin(i pi x) (i = 1..n).
-  i = _to_backend(b, np.arange(1, n + 1, dtype=float))
-  diff = _to_backend(b, np.abs(np.arange(1, n + 1)[:, None] - np.arange(1, n + 1)[None, :]))
-  total = _to_backend(b, np.arange(1, n + 1)[:, None] + np.arange(1, n + 1)[None, :])
-  column = _to_backend(b, np.broadcast_to(np.arange(n)[None, :], (n, n)))
-
-  # Lift-lift term a((1-y) g, (1-y) sin(i pi x)).
-  A0 = B0[:, 0]
-  F2 = 0.5 * (A2[diff] + A2[total])
-  F0 = 0.5 * (A0[diff] - A0[total])
-  flux = ((np.pi ** 2) * i[:, None] * i[None, :] * F2 + F0) @ g_coeff
-
-  # Interior correction terms a(v, (1-y) sin(i pi x)), v = sum_k,l v_coeff[k,l] sin(k pi x) sin(l pi y).
-  Z1 = B1[:, 1:] @ (i[:, None] * v_coeff).T
-  flux = flux + 0.5 * np.pi ** 2 * i * (Z1[diff, column].sum(axis=1) + Z1[total, column].sum(axis=1))
-  Z0 = B0[:, 1:] @ (v_coeff * i[None, :]).T
-  flux = flux - 0.5 * np.pi * (Z0[diff, column].sum(axis=1) - Z0[total, column].sum(axis=1))
+  # The weak flux against sin(i pi x) is the integral of
+  #   a(1-y)^2 g'(x) cos(i pi x) + a(1-y) v_x cos(i pi x) + a(g(x) - v_y) sin(i pi x),
+  # so its Fourier coefficients in x are those of the y-averaged products.
+  flux_x = b.fft1(a2_bar * bdy_tensor_x_der[:, 0] + (a1 * sol_x_der).mean(axis=1))
+  flux_y = b.fft1((a0 * (bdy_tensor - sol_y_der)).mean(axis=1))
+  k = _to_backend(b, np.arange(1, n + 1, dtype=float))
+  flux = np.pi * k * flux_x[1:n+1].real + 1.0j * flux_y[1:n+1]
 
   # Forcing term (f, (1-y) sin(i pi x)).
   if f is not None:
-    f_coeff = transform @ f @ transform
-    flux = flux - (0.5 / np.pi) * (f_coeff @ (1.0 / i))
+    f_coeff = b.fft(extend_antisymmetrically(f))
+    inv_k = _to_backend(b, 1.0 / np.arange(1, n + 1, dtype=float))
+    flux = flux + (2.0 / np.pi) * b.xp.sum(f_coeff[1:n+1, 1:n+1].real * inv_k[None, :], axis=1)
 
-  # Return the nodal values of the boundary flux, projected onto the sine space.
-  return (n + 1) * (transform @ flux)
+  # Transform the flux coefficients back to nodal values 2 sum_i flux_i sin(i pi x).
+  flux = flux.real
+  spectrum = b.complex_zeros((2*n+2,))
+  spectrum[1:n+1] = -1.0j * flux
+  spectrum[n+2:] = 1.0j * flux[::-1]
+  return b.ifft1(spectrum)[1:n+1]
 
-def _cell_trig_moments(n, frequencies, trig, weight=None, points=16):
-  """Integrals of the linear nodal hats on each coefficient cell against trig(k pi t) times a weight.
-
-   The coefficient grid has n+2 nodes, hence n+1 cells on [0,1]. Gauss-Legendre
-   quadrature on each cell is exact for the linear hat times the weight and the
-   trigonometric polynomial (points resolves the highest frequency used by the map).
-
-   Inputs:
-     n: number of interior grid points
-     frequencies: integer wave numbers k of trig(k pi t)
-     trig: np.cos or np.sin
-     weight: optional function of the cell quadrature coordinates
-     points: number of Gauss-Legendre points per cell
-
-   Output:
-     two arrays of shape (n+1, len(frequencies)) holding the integrals against the
-     left and right linear hats of each cell.
-  """
-  nodes, weights = np.polynomial.legendre.leggauss(points)
+def _ramp_squared_weights(n):
+  """Integrals of the linear nodal hats on [0,1] against (1-y)^2."""
+  nodes, weights = np.polynomial.legendre.leggauss(4)
   t = 0.5 * (nodes + 1.0)
   weights = 0.5 * weights
-  cells = n + 1
-  wave = np.pi * np.asarray(frequencies, dtype=float)
-  left = np.zeros((cells, wave.size))
-  right = np.zeros((cells, wave.size))
-  chunk = max(1, min(cells, 200000 // (points * max(1, wave.size))))
-  for start in range(0, cells, chunk):
-    stop = min(start + chunk, cells)
-    y = (np.arange(start, stop)[:, None] + t[None, :]) / cells
-    basis = trig(y[:, :, None] * wave[None, None, :])
-    w = weights[None, :] / cells
-    if weight is not None:
-      w = w * weight(y)
-    left[start:stop] = (basis * (w * (1.0 - t)[None, :])[:, :, None]).sum(axis=1)
-    right[start:stop] = (basis * (w * t[None, :])[:, :, None]).sum(axis=1)
-  return left, right
-
-def _contract_moments(a, X, Y, b):
-  """Contracts piecewise bilinear coefficients with cell moments in x and y."""
-  cells = X[0].shape[0]
-  out = b.zeros((X[0].shape[1], Y[0].shape[1]))
-  for p in range(2):
-    for q in range(2):
-      out = out + X[p].T @ a[p:p + cells, q:q + cells] @ Y[q]
+  h = 1.0 / (n + 1)
+  y = (np.arange(n + 1)[:, None] + t[None, :]) * h
+  w = (1.0 - y) ** 2 * weights[None, :] * h
+  out = np.zeros(n + 2)
+  out[:-1] += (w * (1.0 - t[None, :])).sum(axis=1)
+  out[1:] += (w * t[None, :]).sum(axis=1)
   return out
 
-def prepare_darcy_rhs(bdy_vals, a, device=None):
-  """The boundary values are given on one side of the square. The corresponding matching function is obtained from
-     these boundary values via sin interpolation and tensor product with a linear function in the orthogonal direction.
-     This function calculates the projection onto the two dimensional sin space of the Darcy operator applied to
-     the matching function. The coefficients are as usual assumed to be given by piecewise bilinear interpolation
-     from point values on a grid.
+def _lifting_terms(bdy_vals, a, device=None):
+  """Shared setup for prepare_darcy_rhs and the weak Dirichlet-Neumann map.
 
-   Inputs:
-     bdy_vals: boundary values on one side of the square
-     a: scalar darcy coefficients
-
-   Output:
-     Projection of the Darcy operator applied to the matching function.
+   Returns the projected Darcy operator applied to the boundary lifting, the
+   lifting tensor and its x-derivative on the padded grid, the Fourier
+   representations of a(1-y) and a, and the derivative multiplier in x.
   """
   b = _resolve(device) if device is not None else _backend_of(a)
   bdy_vals = b.asarray(bdy_vals)
@@ -190,7 +148,23 @@ def prepare_darcy_rhs(bdy_vals, a, device=None):
   extended_out_u = b.ifft(out_fft)
   out_u = (1.0/4.0)*(extended_out_u[1:n+1, 1:n+1] + extended_out_u[:n+1:-1, :n+1:-1] - extended_out_u[1:n+1, :n+1:-1] - extended_out_u[:n+1:-1, 1:n+1])
 
-  return out_u
+  return out_u, bdy_tensor, bdy_tensor_x_der, a11, a22, x_factors
+
+def prepare_darcy_rhs(bdy_vals, a, device=None):
+  """The boundary values are given on one side of the square. The corresponding matching function is obtained from
+     these boundary values via sin interpolation and tensor product with a linear function in the orthogonal direction.
+     This function calculates the projection onto the two dimensional sin space of the Darcy operator applied to
+     the matching function. The coefficients are as usual assumed to be given by piecewise bilinear interpolation
+     from point values on a grid.
+
+   Inputs:
+     bdy_vals: boundary values on one side of the square
+     a: scalar darcy coefficients
+
+   Output:
+     Projection of the Darcy operator applied to the matching function.
+  """
+  return _lifting_terms(bdy_vals, a, device)[0]
 
 def prepare_a_symmetrically(a, n):
   """Calculates the projection onto a 2n x 2n Fourier grid of the diffusion coefficient (extended symmetrically)
