@@ -228,6 +228,74 @@ def uniform_grid_solver_tensor(a11, a12, a22, f, tol=10e-6, verbose=False, maxit
   # Apply square root laplace preconditioner to the solution.
   return apply_inverse_square_root_laplace(u)
 
+def _uniform_grid_solver_scalar_batch(a, f, tol=10e-6, maxiter=None, device=None):
+  """Solves the scalar Darcy equation for a batch of right hand sides sharing a.
+
+  args:
+    a: scalar diffusion coefficient on a uniform grid
+    f: forcing terms, with trailing interior shape (n, m) and leading batch dimensions
+    tol: relative tolerance on the RMS of the preconditioned residual
+    maxiter: conjugate gradient iteration limit; defaults to 10*n*m capped at 10000
+    device: None uses a GPU when one is available, "cpu" forces the CPU, "cuda" requires a GPU
+
+  returns:
+    solutions with the same shape as f
+  """
+  b = _resolve(device)
+  a = b.asarray(a)
+  f = b.asarray(f)
+  if f.ndim < 2 or min(f.shape[-2:]) < 1:
+    raise ValueError("f must have a nonempty 2D interior grid")
+  n, m = f.shape[-2:]
+  if a.ndim != 2:
+    raise ValueError("a must be a 2D coefficient array")
+  if not bool(b.xp.isfinite(a).all()):
+    raise ValueError("a must be finite")
+  if bool((a <= 0).any()):
+    raise ValueError("a must be positive")
+  if not np.isfinite(tol) or tol <= 0:
+    raise ValueError("tol must be a positive finite number")
+  if maxiter is None:
+    maxiter = min(10*n*m, 10000)
+  a_ext = extend_coefficients(a, n, m)
+
+  # Apply square root laplace preconditioner to f.
+  rhs = apply_inverse_square_root_laplace(f)
+  u = b.zeros_like(rhs)
+  r = rhs
+  p = rhs
+  axes = (-2, -1)
+  rr = b.xp.mean(r * r, axis=axes)
+  target = tol * b.xp.sqrt(rr)
+  residual = b.xp.sqrt(rr)
+  active = residual > target
+  iter = 1
+  while bool(b.xp.any(active)) and iter <= maxiter:
+    Ap = apply_preconditioned_operator(a_ext, None, a_ext, p)
+    denominator = b.xp.mean(p * Ap, axis=axes)
+    bad = active & (~b.xp.isfinite(denominator) | (denominator <= 0))
+    if bool(b.xp.any(bad)):
+      raise RuntimeError("CG breakdown: nonfinite residual or nonpositive curvature")
+    safe_denominator = b.xp.where(active, denominator, 1.0)
+    alpha = b.xp.where(active, rr / safe_denominator, 0.0)
+    u = u + alpha[..., None, None] * p
+    r_new = r - alpha[..., None, None] * Ap
+    rr_new = b.xp.mean(r_new * r_new, axis=axes)
+    if bool(b.xp.any(active & (~b.xp.isfinite(rr_new)))):
+      raise RuntimeError("CG residual became nonfinite")
+    beta = b.xp.where(active, rr_new / b.xp.where(rr == 0, 1.0, rr), 0.0)
+    p = b.xp.where(active[..., None, None], r_new + beta[..., None, None] * p, 0.0)
+    r = r_new
+    rr = rr_new
+    residual = b.xp.sqrt(rr)
+    active = residual > target
+    iter += 1
+  if bool(b.xp.any(residual > target)):
+    raise RuntimeError(f"CG did not converge in {maxiter} iterations (preconditioned residual RMS={float(b.xp.max(residual)):.3e}, target={float(b.xp.max(target)):.3e})")
+
+  # Apply square root laplace preconditioner to the solution.
+  return apply_inverse_square_root_laplace(u)
+
 def _next_power_of_two(n):
     return 1 if n <= 1 else 1 << (n - 1).bit_length()
 
@@ -262,16 +330,17 @@ def _signed_frequencies(n):
 def apply_preconditioned_operator(a11, a12, a22, u):
   """Applies the Darcy operator, symmetrically preconditioned by the Laplacian. The coefficients a are
      assumed to already be extended to a large enough grid by the function extend_coefficients below.
+     Leading dimensions of u are independent right hand sides sharing the same coefficients.
 
   args:
     a11, a12, a22: tensor diffusion coefficient, already extended; a12=None means no cross term
-    u: iterate
+    u: iterate (a single 2-D array or a batch with trailing shape (n, m))
 
   returns:
     next iterate
   """
   b = _backend_of(u)
-  n, m = u.shape
+  n, m = u.shape[-2:]
 
   # Apply right preconditioner matrix.
   u1 = apply_inverse_square_root_laplace(u)
@@ -312,10 +381,10 @@ def apply_preconditioned_operator(a11, a12, a22, u):
 
   # Project onto the sin space (of antisymmetric functions on the larger grid).
   extended_out_u = b.ifft(out_fft)
-  pp = extended_out_u[1:n+1, 1:m+1]
-  nn = b.flip(b.flip(extended_out_u[n+2:, m+2:], 0), 1)
-  pn = b.flip(extended_out_u[1:n+1, m+2:], 1)
-  npart = b.flip(extended_out_u[n+2:, 1:m+1], 0)
+  pp = extended_out_u[..., 1:n+1, 1:m+1]
+  nn = b.flip(b.flip(extended_out_u[..., n+2:, m+2:], -2), -1)
+  pn = b.flip(extended_out_u[..., 1:n+1, m+2:], -1)
+  npart = b.flip(extended_out_u[..., n+2:, 1:m+1], -2)
   out_u = 0.25 * (pp + nn - pn - npart)
 
   # Apply other half of Laplace preconditioner.
@@ -443,65 +512,67 @@ def extend_antisymmetrically(u):
   """Extends the input antisymmetrically periodically with zero boundary conditions.
 
   args:
-    u: input
+    u: input, with trailing shape (n, m); leading dimensions are batched
 
   returns:
     extended input
   """
   b = _backend_of(u)
-  n, m = u.shape
-  extended_u = b.zeros((2*n+2, 2*m+2))
-  extended_u[1:n+1, 1:m+1] = u
-  extended_u[n+2:2*n+2, 1:m+1] = -1.0 * u[::-1 ,:]
-  extended_u[1:n+1, m+2:2*m+2] = -1.0 * u[:, ::-1]
-  extended_u[n+2:2*n+2, m+2:2*m+2] = u[::-1, ::-1]
+  n, m = u.shape[-2:]
+  extended_u = b.zeros(u.shape[:-2] + (2*n+2, 2*m+2))
+  extended_u[..., 1:n+1, 1:m+1] = u
+  extended_u[..., n+2:2*n+2, 1:m+1] = -1.0 * u[..., ::-1 ,:]
+  extended_u[..., 1:n+1, m+2:2*m+2] = -1.0 * u[..., :, ::-1]
+  extended_u[..., n+2:2*n+2, m+2:2*m+2] = u[..., ::-1, ::-1]
 
   return extended_u
 
 def extend_fft(u_fft, n, m):
   """Given the Fourier transform of a function u, extends this to a larger grid with sizes n x m.
      If n or m are even, we must take care to split the half frequencies into positive and negative parts.
+     Leading dimensions of u_fft are batched.
 
   args:
     u_fft: input Fourier transform
     n, m: dimensions of the larger grid, should both be at least as large as the dimensions of u
 
   returns:
-    extended Fourier transform on a grid of size n x m.
+    extended Fourier transform on a grid of size n x m
   """
   b = _backend_of(u_fft)
-  extended_fft = b.complex_zeros((n, m))
-  n_u, m_u = u_fft.shape
+  extended_fft = b.complex_zeros(u_fft.shape[:-2] + (n, m))
+  n_u, m_u = u_fft.shape[-2:]
 
   # Determine largest odd numbers less than n_u and m_u.
   n_odd = 2 * ((n_u-1)//2) + 1
   m_odd = 2 * ((m_u-1)//2) + 1
 
   # Fill in all of the Fourier modes except the potential middle frequency.
-  extended_fft[0:n_odd // 2 + 1, 0:m_odd // 2 + 1] += u_fft[0:n_odd // 2 + 1, 0:m_odd // 2 + 1]
-  extended_fft[0:n_odd // 2 + 1, :-(m_odd // 2)-1:-1] += u_fft[0:n_odd // 2 + 1, :-(m_odd // 2)-1:-1]
-  extended_fft[:-(n_odd // 2)-1:-1, 0:m_odd // 2 + 1] += u_fft[:-(n_odd // 2)-1:-1, 0:m_odd // 2 + 1]
-  extended_fft[:-(n_odd // 2)-1:-1, :-(m_odd // 2)-1:-1] += u_fft[:-(n_odd // 2)-1:-1, :-(m_odd // 2)-1:-1]
+  extended_fft[..., 0:n_odd // 2 + 1, 0:m_odd // 2 + 1] += u_fft[..., 0:n_odd // 2 + 1, 0:m_odd // 2 + 1]
+  extended_fft[..., 0:n_odd // 2 + 1, :-(m_odd // 2)-1:-1] += u_fft[..., 0:n_odd // 2 + 1, :-(m_odd // 2)-1:-1]
+  extended_fft[..., :-(n_odd // 2)-1:-1, 0:m_odd // 2 + 1] += u_fft[..., :-(n_odd // 2)-1:-1, 0:m_odd // 2 + 1]
+  extended_fft[..., :-(n_odd // 2)-1:-1, :-(m_odd // 2)-1:-1] += u_fft[..., :-(n_odd // 2)-1:-1, :-(m_odd // 2)-1:-1]
 
   # Fill in the remaining frequencies. Half frequencies must be split between positive and negative pieces.
   if n_u % 2 == 0:
-    extended_fft[n_u // 2, 0:m_odd // 2 + 1] += 0.5 * u_fft[n_u // 2, 0:m_odd // 2 + 1]
-    extended_fft[-(n_u // 2), 0:m_odd // 2 + 1] += 0.5 * u_fft[n_u // 2, 0:m_odd // 2 + 1]
+    extended_fft[..., n_u // 2, 0:m_odd // 2 + 1] += 0.5 * u_fft[..., n_u // 2, 0:m_odd // 2 + 1]
+    extended_fft[..., -(n_u // 2), 0:m_odd // 2 + 1] += 0.5 * u_fft[..., n_u // 2, 0:m_odd // 2 + 1]
 
   if m_u % 2 == 0:
-    extended_fft[0:n_odd // 2 + 1, m_u // 2] += 0.5 * u_fft[0:n_odd // 2 + 1, m_u // 2]
-    extended_fft[0:n_odd // 2 + 1, -(m_u // 2)] = 0.5 * u_fft[0:n_odd // 2 + 1, m_u // 2]
+    extended_fft[..., 0:n_odd // 2 + 1, m_u // 2] += 0.5 * u_fft[..., 0:n_odd // 2 + 1, m_u // 2]
+    extended_fft[..., 0:n_odd // 2 + 1, -(m_u // 2)] = 0.5 * u_fft[..., 0:n_odd // 2 + 1, m_u // 2]
 
   if (n_u % 2 == 0) and (m_u//2 == 0):
-    extended_fft[n_u // 2, m_u // 2] += 0.25 * u_fft[n_u // 2, m_u // 2]
-    extended_fft[-(n_u // 2), m_u // 2] += 0.25 * u_fft[n_u // 2, m_u // 2]
-    extended_fft[n_u // 2, -(m_u // 2)] += 0.25 * u_fft[n_u // 2, m_u // 2]
-    extended_fft[-(n_u // 2), -(m_u // 2)] += 0.25 * u_fft[n_u // 2, m_u // 2]
+    extended_fft[..., n_u // 2, m_u // 2] += 0.25 * u_fft[..., n_u // 2, m_u // 2]
+    extended_fft[..., -(n_u // 2), m_u // 2] += 0.25 * u_fft[..., n_u // 2, m_u // 2]
+    extended_fft[..., n_u // 2, -(m_u // 2)] += 0.25 * u_fft[..., n_u // 2, m_u // 2]
+    extended_fft[..., -(n_u // 2), -(m_u // 2)] += 0.25 * u_fft[..., n_u // 2, m_u // 2]
 
   return extended_fft
 
 def project_fft(u_fft, n, m):
   """Projects the Fourier transform of a function u onto the space spanned by n x m Fourier frequencies.
+     Leading dimensions of u_fft are batched.
 
   args:
     u_fft: input Fourier transform
@@ -511,31 +582,32 @@ def project_fft(u_fft, n, m):
     Projected Fourier transform on a grid of size n x m.
   """
   b = _backend_of(u_fft)
-  projected_fft = b.complex_zeros((n, m))
+  projected_fft = b.complex_zeros(u_fft.shape[:-2] + (n, m))
   
   # Determine the smallest odd numbers larger than n and m.
   n_odd = 2 * (n // 2) + 1
   m_odd = 2 * (m // 2) + 1
 
   # Fill in the frequencies. For even n or m, the middle frequency is hit twice.
-  projected_fft[0:n_odd // 2 + 1, 0:m_odd // 2 + 1] += u_fft[0:n_odd // 2 + 1, 0:m_odd // 2 + 1]
-  projected_fft[0:n_odd // 2 + 1, :-(m_odd // 2)-1:-1] += u_fft[0:n_odd // 2 + 1, :-(m_odd // 2)-1:-1]
-  projected_fft[:-(n_odd // 2)-1:-1, 0:m_odd // 2 + 1] += u_fft[:-(n_odd // 2)-1:-1, 0:m_odd // 2 + 1]
-  projected_fft[:-(n_odd // 2)-1:-1, :-(m_odd // 2)-1:-1] += u_fft[:-(n_odd // 2)-1:-1, :-(m_odd // 2)-1:-1]
+  projected_fft[..., 0:n_odd // 2 + 1, 0:m_odd // 2 + 1] += u_fft[..., 0:n_odd // 2 + 1, 0:m_odd // 2 + 1]
+  projected_fft[..., 0:n_odd // 2 + 1, :-(m_odd // 2)-1:-1] += u_fft[..., 0:n_odd // 2 + 1, :-(m_odd // 2)-1:-1]
+  projected_fft[..., :-(n_odd // 2)-1:-1, 0:m_odd // 2 + 1] += u_fft[..., :-(n_odd // 2)-1:-1, 0:m_odd // 2 + 1]
+  projected_fft[..., :-(n_odd // 2)-1:-1, :-(m_odd // 2)-1:-1] += u_fft[..., :-(n_odd // 2)-1:-1, :-(m_odd // 2)-1:-1]
 
   return projected_fft
 
 def apply_inverse_square_root_laplace(u):
   """Applies the inverse of the square root of the Laplacian with zero-boundary conditions on a uniform grid.
+     Leading dimensions of u are independent right hand sides.
 
   args:
-    u: input
+    u: input, with trailing shape (n, m)
 
   returns:
     square root of the inverse Laplace operator applied to u.
   """
   b = _backend_of(u)
-  n, m = u.shape
+  n, m = u.shape[-2:]
 
   # Extend u antisymmetrically using the zero boundary conditions.
   extended_grid = extend_antisymmetrically(u)
@@ -547,11 +619,11 @@ def apply_inverse_square_root_laplace(u):
   y_factors = np.minimum(np.arange(2*m+2), np.arange(2*m+2,0,-1))
   xf, yf = b.meshgrid(_to_backend(b, x_factors), _to_backend(b, y_factors))
   scaling_factors = np.pi * b.xp.sqrt(xf * xf + yf * yf)
-  fourier_transform[1:, 1:] = fourier_transform[1:, 1:] / scaling_factors[1:, 1:]
+  fourier_transform[..., 1:, 1:] = fourier_transform[..., 1:, 1:] / scaling_factors[1:, 1:]
 
   # Invert the Fourier transform and extract the function.
   inverse_transform = b.ifft(fourier_transform)
-  return inverse_transform[1:n+1, 1:m+1]
+  return inverse_transform[..., 1:n+1, 1:m+1]
 
 if __name__ == '__main__':
   n, m = (512, 512)

@@ -20,6 +20,7 @@ import unittest
 import numpy as np
 from examples.data_gen import single_side_dirichlet_neumann_map
 from examples.data_gen import single_side_dirichlet_neumann_matrix
+from examples.data_gen.darcy_solver_2d import uniform_grid_solver_scalar, _uniform_grid_solver_scalar_batch
 from examples.data_gen.dirichlet_neumann import prepare_darcy_rhs
 
 def interior_grid(n):
@@ -287,6 +288,35 @@ class TestDirichletNeumannMap(unittest.TestCase):
       single_side_dirichlet_neumann_matrix(5, 3, np.ones((5, 5)))
     with self.assertRaises(ValueError):
       single_side_dirichlet_neumann_matrix(5, 5, np.ones((5, 5)))
+
+  def test_batched_map_matches_the_column_loop(self):
+    """A batch of boundary data is solved together, including an empty column."""
+    n, batch_size = 7, 3
+    XN, YN = nodal_grid(n)
+    a = 2 + 0.5 * np.sin(2 * np.pi * XN) * np.sin(2 * np.pi * YN)
+    x = np.arange(1, n + 1) / (n + 1)
+    batch = np.stack([np.sin(np.pi * x), np.zeros(n), np.sin(3 * np.pi * x)])
+    together = single_side_dirichlet_neumann_map(batch, a, None, device="cpu")
+    separate = np.stack([
+        single_side_dirichlet_neumann_map(batch[j], a, None, device="cpu")
+        for j in range(batch_size)])
+    self.assertEqual(together.shape, (batch_size, n))
+    self.assertLess(np.abs(together - separate).max() / np.abs(separate).max(), 1e-12)
+    self.assertLess(np.abs(together[1]).max(), 1e-14)
+
+  def test_batched_solver_matches_single_solves(self):
+    """The batched CG stops independently per right hand side."""
+    n, batch_size = 7, 3
+    XN, YN = nodal_grid(n)
+    a = 2 + 0.5 * np.sin(2 * np.pi * XN) * np.sin(2 * np.pi * YN)
+    rng = np.random.default_rng(5)
+    forcing = np.stack([rng.standard_normal((n, n)), np.zeros((n, n)), np.ones((n, n))])
+    together = _uniform_grid_solver_scalar_batch(a, forcing, device="cpu")
+    separate = np.stack([
+        uniform_grid_solver_scalar(a, forcing[j], device="cpu")
+        for j in range(batch_size)])
+    self.assertLess(np.abs(together - separate).max() / np.abs(separate).max(), 1e-12)
+    self.assertLess(np.abs(together[1]).max(), 1e-14)
 
 if __name__ == '__main__':
   unittest.main()

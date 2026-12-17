@@ -8,6 +8,7 @@
 import numpy as np
 
 from .darcy_solver_2d import (uniform_grid_solver_scalar, uniform_grid_solver_tensor,
+                              _uniform_grid_solver_scalar_batch,
                               _next_fast_size, _signed_frequencies, extend_fft, project_fft,
                               extend_coefficients, extend_antisymmetrically,
                               _Backend, _backend_of, _resolve, _to_backend, gpu_available)
@@ -24,7 +25,7 @@ def single_side_dirichlet_neumann_map(bdy_vals, a, f, device=None):
    grid of the L2 projection of that flux onto the sine space.
 
    Inputs:
-     bdy_vals: boundary values on bottom side of the square
+     bdy_vals: boundary values on bottom side of the square; leading dimensions are batched
      a: scalar darcy coefficients
      f: additional RHS
      device: None uses a GPU when one is available, "cpu" forces the CPU, "cuda" requires a GPU
@@ -35,7 +36,7 @@ def single_side_dirichlet_neumann_map(bdy_vals, a, f, device=None):
   b = _resolve(device)
   bdy_vals = b.asarray(bdy_vals)
   a = b.asarray(a)
-  n, = bdy_vals.shape
+  n = bdy_vals.shape[-1]
   f = None if f is None else b.asarray(f)
 
   # Solve for the interior correction, reusing the lifting and coefficient
@@ -43,7 +44,10 @@ def single_side_dirichlet_neumann_map(bdy_vals, a, f, device=None):
   rhs, bdy_tensor, bdy_tensor_x_der, a1, a0, x_factors = _lifting_terms(bdy_vals, a, device)
   if f is not None:
     rhs = rhs + f
-  sol = uniform_grid_solver_scalar(a, rhs, device=device)
+  if bdy_vals.ndim == 1:
+    sol = uniform_grid_solver_scalar(a, rhs, device=device)
+  else:
+    sol = _uniform_grid_solver_scalar_batch(a, rhs, device=device)
 
   # Derivatives of the interior correction on the padded grid.
   large_n = x_factors.shape[0]
@@ -68,23 +72,23 @@ def single_side_dirichlet_neumann_map(bdy_vals, a, f, device=None):
   # The weak flux against sin(i pi x) is the integral of
   #   a(1-y)^2 g'(x) cos(i pi x) + a(1-y) v_x cos(i pi x) + a(g(x) - v_y) sin(i pi x),
   # so its Fourier coefficients in x are those of the y-averaged products.
-  flux_x = b.fft1(a2_bar * bdy_tensor_x_der[:, 0] + (a1 * sol_x_der).mean(axis=1))
-  flux_y = b.fft1((a0 * (bdy_tensor - sol_y_der)).mean(axis=1))
+  flux_x = b.fft1(a2_bar * bdy_tensor_x_der[..., 0] + (a1 * sol_x_der).mean(axis=-1))
+  flux_y = b.fft1((a0 * (bdy_tensor - sol_y_der)).mean(axis=-1))
   k = _to_backend(b, np.arange(1, n + 1, dtype=float))
-  flux = np.pi * k * flux_x[1:n+1].real + 1.0j * flux_y[1:n+1]
+  flux = np.pi * k * flux_x[..., 1:n+1].real + 1.0j * flux_y[..., 1:n+1]
 
   # Forcing term (f, (1-y) sin(i pi x)).
   if f is not None:
     f_coeff = b.fft(extend_antisymmetrically(f))
     inv_k = _to_backend(b, 1.0 / np.arange(1, n + 1, dtype=float))
-    flux = flux + (2.0 / np.pi) * b.xp.sum(f_coeff[1:n+1, 1:n+1].real * inv_k[None, :], axis=1)
+    flux = flux + (2.0 / np.pi) * b.xp.sum(f_coeff[..., 1:n+1, 1:n+1].real * inv_k, axis=-1)
 
   # Transform the flux coefficients back to nodal values 2 sum_i flux_i sin(i pi x).
   flux = flux.real
-  spectrum = b.complex_zeros((2*n+2,))
-  spectrum[1:n+1] = -1.0j * flux
-  spectrum[n+2:] = 1.0j * flux[::-1]
-  return b.ifft1(spectrum)[1:n+1]
+  spectrum = b.complex_zeros(flux.shape[:-1] + (2*n+2,))
+  spectrum[..., 1:n+1] = -1.0j * flux
+  spectrum[..., n+2:] = 1.0j * flux[..., ::-1]
+  return b.ifft1(spectrum)[..., 1:n+1]
 
 def single_side_dirichlet_neumann_matrix(m, n, a, device=None):
   """Calculates the full single-side Dirichlet-Neumann matrix on the square.
@@ -93,7 +97,10 @@ def single_side_dirichlet_neumann_matrix(m, n, a, device=None):
    interior boundary nodes x_j = j/(m+1), j = 1..m. Each column is obtained by
    lifting the trigonometric polynomial of a standard basis vector from the
    m-point grid to the n-point grid, applying single_side_dirichlet_neumann_map,
-   and projecting the resulting sin polynomial back to the m-point grid.
+   and projecting the resulting sin polynomial back to the m-point grid. All
+   columns are solved as one batch; for large padded grids the batch is split
+   into memory-bounded chunks, each processed with batched array operations and
+   FFTs on the GPU.
 
    Inputs:
      m: number of equally spaced nodes on the boundary
@@ -116,11 +123,18 @@ def single_side_dirichlet_neumann_matrix(m, n, a, device=None):
     raise ValueError("a must be given on the (n+2) x (n+2) nodal grid")
 
   # Lift every standard basis vector of the m-point sine space to the n-point
-  # grid; row j is the boundary data for column j of the matrix.
+  # grid; row j is the boundary data for column j of the matrix. The map and
+  # solver process all rows as one batch, split only to bound padded-grid memory.
   lifted = _resize_sine_polynomials(_to_backend(b, np.eye(m)), n, b)
-  flux_n = b.zeros((m, n))
-  for j in range(m):
-    flux_n[j] = single_side_dirichlet_neumann_map(lifted[j], a, None, device=device)
+  large_n = _next_fast_size(4*n+7)
+  max_batch = max(1, min(m, (256 * 1024 * 1024) // (large_n * large_n * 16)))
+  if max_batch >= m:
+    flux_n = single_side_dirichlet_neumann_map(lifted, a, None, device=device)
+  else:
+    flux_n = b.zeros((m, n))
+    for start in range(0, m, max_batch):
+      stop = min(start + max_batch, m)
+      flux_n[start:stop] = single_side_dirichlet_neumann_map(lifted[start:stop], a, None, device=device)
 
   # Project the n-point flux polynomials back to the m-point sine space; row j
   # is column j of the matrix.
@@ -163,21 +177,23 @@ def _ramp_squared_weights(n):
 def _lifting_terms(bdy_vals, a, device=None):
   """Shared setup for prepare_darcy_rhs and the weak Dirichlet-Neumann map.
 
-   Returns the projected Darcy operator applied to the boundary lifting, the
-   lifting tensor and its x-derivative on the padded grid, the Fourier
-   representations of a(1-y) and a, and the derivative multiplier in x.
+   Leading dimensions of bdy_vals are batched. Returns the projected Darcy
+   operator applied to the boundary lifting, the lifting tensor and its
+   x-derivative on the padded grid, the Fourier representations of a(1-y) and
+   a, and the derivative multiplier in x.
   """
   b = _resolve(device) if device is not None else _backend_of(a)
   bdy_vals = b.asarray(bdy_vals)
   a = b.asarray(a)
   # Determine correct sizes for the grids to ensure correct products.
-  n, = bdy_vals.shape
+  n = bdy_vals.shape[-1]
+  batch_shape = bdy_vals.shape[:-1]
   large_n = _next_fast_size(4*n+7)
 
   # Set up the transverse part of the tensor product.
   bdy_fft = b.fft1(extend_antisymmetrically_one_dim(bdy_vals))
-  extended_bdy_fft = b.complex_zeros((2*n+2,2*n+2))
-  extended_bdy_fft[:,0] = bdy_fft
+  extended_bdy_fft = b.complex_zeros(batch_shape + (2*n+2,2*n+2))
+  extended_bdy_fft[..., :, 0] = bdy_fft
   bdy_tensor_fft = extend_fft(extended_bdy_fft, large_n, large_n)
 
   # Set up the derivative multipliers in the x,y-directions.
@@ -207,7 +223,7 @@ def _lifting_terms(bdy_vals, a, device=None):
 
   # Project onto the sin space (of antisymmetric functions on the larger grid).
   extended_out_u = b.ifft(out_fft)
-  out_u = (1.0/4.0)*(extended_out_u[1:n+1, 1:n+1] + extended_out_u[:n+1:-1, :n+1:-1] - extended_out_u[1:n+1, :n+1:-1] - extended_out_u[:n+1:-1, 1:n+1])
+  out_u = (1.0/4.0)*(extended_out_u[..., 1:n+1, 1:n+1] + extended_out_u[..., :n+1:-1, :n+1:-1] - extended_out_u[..., 1:n+1, :n+1:-1] - extended_out_u[..., :n+1:-1, 1:n+1])
 
   return out_u, bdy_tensor, bdy_tensor_x_der, a11, a22, x_factors
 
@@ -318,6 +334,7 @@ def prepare_a_symmetrically(a, n):
 def extend_antisymmetrically_one_dim(vals):
   """Extends a given one-dimensional function antisymmetrically.
 
+   Leading dimensions of vals are batched.
    Inputs:
      vals
 
@@ -325,10 +342,10 @@ def extend_antisymmetrically_one_dim(vals):
      antisymmetrically extended function.
   """
   b = _backend_of(vals)
-  n = vals.shape[0]
-  output = b.zeros((2*n+2))
-  output[1:n+1] = vals
-  output[n+2:] = -1.0 * vals[::-1]
+  n = vals.shape[-1]
+  output = b.zeros(vals.shape[:-1] + (2*n+2,))
+  output[..., 1:n+1] = vals
+  output[..., n+2:] = -1.0 * vals[..., ::-1]
   return output
 
 if __name__ == '__main__':
