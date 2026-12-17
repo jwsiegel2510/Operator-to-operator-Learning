@@ -4,3 +4,4 @@ from .random_sampling import sample_gaussian_field
 from .random_sampling import sample_scalar_diffusion
 from .random_sampling import sample_piecewise_constant_scalar_diffusion
 from .dirichlet_neumann import single_side_dirichlet_neumann_map 
+from .dirichlet_neumann import single_side_dirichlet_neumann_matrix

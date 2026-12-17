@@ -86,6 +86,67 @@ def single_side_dirichlet_neumann_map(bdy_vals, a, f, device=None):
   spectrum[n+2:] = 1.0j * flux[::-1]
   return b.ifft1(spectrum)[1:n+1]
 
+def single_side_dirichlet_neumann_matrix(m, n, a, device=None):
+  """Calculates the full single-side Dirichlet-Neumann matrix on the square.
+
+   The boundary space is the nodal sin polynomials on the m equally spaced
+   interior boundary nodes x_j = j/(m+1), j = 1..m. Each column is obtained by
+   lifting the trigonometric polynomial of a standard basis vector from the
+   m-point grid to the n-point grid, applying single_side_dirichlet_neumann_map,
+   and projecting the resulting sin polynomial back to the m-point grid.
+
+   Inputs:
+     m: number of equally spaced nodes on the boundary
+     n: number of interior grid points in each coordinate direction (n >= m)
+     a: scalar darcy coefficients on the (n+2) x (n+2) nodal grid
+     device: None uses a GPU when one is available, "cpu" forces the CPU, "cuda" requires a GPU
+
+   Output:
+     (m, m) array of the weak Dirichlet-Neumann map in the nodal sine basis.
+  """
+  if not isinstance(m, int) or isinstance(m, bool) or m < 1:
+    raise ValueError("m must be a positive integer")
+  if not isinstance(n, int) or isinstance(n, bool) or n < 1:
+    raise ValueError("n must be a positive integer")
+  if n < m:
+    raise ValueError("n must be at least m to lift the boundary sine basis")
+  b = _resolve(device)
+  a = b.asarray(a)
+  if a.shape != (n + 2, n + 2):
+    raise ValueError("a must be given on the (n+2) x (n+2) nodal grid")
+
+  # Lift every standard basis vector of the m-point sine space to the n-point
+  # grid; row j is the boundary data for column j of the matrix.
+  lifted = _resize_sine_polynomials(_to_backend(b, np.eye(m)), n, b)
+  flux_n = b.zeros((m, n))
+  for j in range(m):
+    flux_n[j] = single_side_dirichlet_neumann_map(lifted[j], a, None, device=device)
+
+  # Project the n-point flux polynomials back to the m-point sine space; row j
+  # is column j of the matrix.
+  return _resize_sine_polynomials(flux_n, m, b).T
+
+def _resize_sine_polynomials(values, target, b):
+  """Changes the grid size of rows of nodal sin polynomial values.
+
+   values has shape (batch, source), each row giving nodal values of a sin
+   polynomial on source equally spaced interior nodes. The Fourier transform is
+   zero-padded (if target > source) or truncated (if target < source) along the
+   last axis and inverted on the target grid. All rows are processed with one
+   batched FFT, so the operation parallelizes directly on a GPU.
+  """
+  values = b.asarray(values)
+  batch, source = values.shape
+  extended = b.zeros((batch, 2*source + 2))
+  extended[:, 1:source+1] = values
+  extended[:, source+2:] = -values[:, ::-1]
+  spectrum = b.fft1(extended)
+  modes = min(source, target)
+  resized = b.complex_zeros((batch, 2*target + 2))
+  resized[:, :modes+1] = spectrum[:, :modes+1]
+  resized[:, 2*target+2-modes:] = spectrum[:, 2*source+2-modes:]
+  return b.ifft1(resized)[:, 1:target+1]
+
 def _ramp_squared_weights(n):
   """Integrals of the linear nodal hats on [0,1] against (1-y)^2."""
   nodes, weights = np.polynomial.legendre.leggauss(4)

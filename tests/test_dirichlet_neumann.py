@@ -19,6 +19,7 @@
 import unittest
 import numpy as np
 from examples.data_gen import single_side_dirichlet_neumann_map
+from examples.data_gen import single_side_dirichlet_neumann_matrix
 from examples.data_gen.dirichlet_neumann import prepare_darcy_rhs
 
 def interior_grid(n):
@@ -47,6 +48,11 @@ def diagonal_entry(a, n, k):
   x = np.arange(1, n + 1) / (n + 1)
   g = np.sin(k * np.pi * x)
   return (sine_transform(n) @ single_side_dirichlet_neumann_map(g, a, np.zeros((n, n))))[k - 1]
+
+def mode_basis_matrix(D, m):
+  """Nodal-basis matrix D expressed in the sine coefficient basis."""
+  T = sine_transform(m)
+  return T @ D @ (0.5 * (m + 1) * T)
 
 def composite_projection(values, n, points=16):
   """L2 projection of a function given as a callable, exact for the integrands here.
@@ -208,6 +214,79 @@ class TestDirichletNeumannMap(unittest.TestCase):
       n = 31
       value = diagonal_entry((2 + 3 * nodal_grid(n)[1]) * np.ones((n + 2, n + 2)), n, k)
       self.assertLess(abs(value - reference) / reference, 0.05, f'k = {k}')
+
+  def test_matrix_columns_are_map_applied_to_nodal_basis_vectors(self):
+    """For m = n the columns are the map applied to the standard nodal basis."""
+    n = 7
+    XN, YN = nodal_grid(n)
+    a = 2 + 0.5 * np.sin(2 * np.pi * XN) * np.sin(2 * np.pi * YN)
+    D = single_side_dirichlet_neumann_matrix(n, n, a, device="cpu")
+    self.assertEqual(D.shape, (n, n))
+    columns = np.column_stack([
+        single_side_dirichlet_neumann_map(np.eye(n)[:, j], a, np.zeros((n, n)), device="cpu")
+        for j in range(n)])
+    self.assertLess(np.abs(D - columns).max() / np.abs(columns).max(), 1e-10)
+
+  def test_matrix_with_finer_solution_grid_uses_trigonometric_interpolation(self):
+    """m = 5 boundary nodes solved on an n = 15 grid matches the interpolated map."""
+    m, n = 5, 15
+    XN, YN = nodal_grid(n)
+    a = 2 + XN + 0.5 * np.sin(2 * np.pi * XN) * np.sin(2 * np.pi * YN)
+    g = np.random.default_rng(3).standard_normal(m)
+    Tm, Tn = sine_transform(m), sine_transform(n)
+    coefficients = Tm @ g
+    g_n = ((n + 1) / 2) * Tn[:, :m] @ coefficients
+    flux_n = single_side_dirichlet_neumann_map(g_n, a, np.zeros((n, n)), device="cpu")
+    flux_m = ((m + 1) / 2) * Tm @ (Tn @ flux_n)[:m]
+    D = single_side_dirichlet_neumann_matrix(m, n, a, device="cpu")
+    self.assertEqual(D.shape, (m, m))
+    self.assertLess(np.abs(D @ g - flux_m).max() / np.abs(flux_m).max(), 1e-4)
+
+  def test_matrix_constant_coefficient_is_diagonal_in_sine_basis(self):
+    """For a = 1 the mode-basis matrix is diagonal with entries k pi coth(k pi)."""
+    m, n = 7, 31
+    D = single_side_dirichlet_neumann_matrix(m, n, np.ones((n + 2, n + 2)), device="cpu")
+    M = mode_basis_matrix(D, m)
+    self.assertLess(np.abs(M - np.diag(np.diag(M))).max(), 1e-8)
+    for k in range(1, 4):
+      exact = k * np.pi / np.tanh(k * np.pi)
+      self.assertLess(abs(M[k - 1, k - 1] - exact) / exact, 1e-3, f'k = {k}')
+
+  def test_matrix_is_self_adjoint_and_positive_definite(self):
+    """In the sine basis the weak matrix is symmetric positive definite."""
+    m, n = 7, 15
+    XN, YN = nodal_grid(n)
+    a = 2 + 0.5 * np.sin(2 * np.pi * XN) * np.sin(2 * np.pi * YN)
+    D = single_side_dirichlet_neumann_matrix(m, n, a, device="cpu")
+    M = mode_basis_matrix(D, m)
+    self.assertLess(np.abs(M - M.T).max() / np.abs(M).max(), 1e-4)
+    self.assertGreater(np.linalg.eigvalsh(M).min(), 0.0)
+
+  def test_matrix_layered_coefficient_matches_the_exact_diagonal(self):
+    """a = 1 below y = 1/2 and a = 100 above: the x modes decouple exactly."""
+    m, n = 5, 31
+    XN, YN = nodal_grid(n)
+    y0, a1, a2 = 0.5, 1.0, 100.0
+    a = np.where(YN < y0, a1, a2)
+    D = single_side_dirichlet_neumann_matrix(m, n, a, device="cpu")
+    M = mode_basis_matrix(D, m)
+    self.assertLess(np.abs(M - np.diag(np.diag(M))).max() / np.abs(M).max(), 1e-3)
+    for k in range(1, 3):
+      lam = k * np.pi
+      E0 = np.exp(-2 * lam * y0)
+      E1 = np.exp(-2 * lam * (1 - y0))
+      th = (1 - E0) / (1 + E0)
+      coth = (1 + E1) / (1 - E1)
+      exact = a1 * lam * (a1 * th + a2 * coth) / (a1 + a2 * coth * th)
+      self.assertLess(abs(M[k - 1, k - 1] - exact) / exact, 0.03, f'k = {k}')
+
+  def test_matrix_rejects_bad_arguments(self):
+    with self.assertRaises(ValueError):
+      single_side_dirichlet_neumann_matrix(0, 5, np.ones((7, 7)))
+    with self.assertRaises(ValueError):
+      single_side_dirichlet_neumann_matrix(5, 3, np.ones((5, 5)))
+    with self.assertRaises(ValueError):
+      single_side_dirichlet_neumann_matrix(5, 5, np.ones((5, 5)))
 
 if __name__ == '__main__':
   unittest.main()
