@@ -2,10 +2,6 @@
 #
 # Contains utility functions for plotting two-dimensional functions.
 
-import matplotlib.pyplot as plt
-from matplotlib import cm
-import jax.numpy as jnp
-
 # Function for plotting the solution.
 def plot_values(Xval, Yval, solution):
   """A function which plots the solution evaluated on a grid.
@@ -15,6 +11,9 @@ def plot_values(Xval, Yval, solution):
     Yval: An array of y-cordinates
     solution: An array of solution values
   """
+  import matplotlib.pyplot as plt
+  from matplotlib import cm
+
   fig, ax = plt.subplots(subplot_kw={"projection": "3d"})
   surf = ax.plot_trisurf(Xval, Yval, solution, cmap=cm.coolwarm,
                        linewidth=0, antialiased=False)

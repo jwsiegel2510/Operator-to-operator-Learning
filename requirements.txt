@@ -9,4 +9,7 @@ matplotlib
 opt-einsum
 h5py
 zarr
-neuraloperator
+numpy
+scipy
+torch>=2.1
+neuraloperator>=2.0.0

@@ -43,6 +43,15 @@ def sample_scalar_diffusion(n, m, width_smooth=0.2, width_rough=0.025, variance 
   a_choice = sample_gaussian_field(n, m, width=width_rough, variance = 1.0)
   return np.where(a_choice >= 0, np.exp(a_1 - spread), np.exp(a_2 + spread))
 
+def sample_tensor_diffusion(n, m):
+  """Sample symmetric positive definite diffusion, ordered (a11, a22, a12)."""
+  a11 = sample_scalar_diffusion(n, m)
+  a22 = sample_scalar_diffusion(n, m)
+  # Bound the correlation away from +/-1 to keep the determinant positive.
+  correlation = 0.8 * np.tanh(sample_gaussian_field(n, m, width=0.2))
+  return np.stack((a11, a22, correlation * np.sqrt(a11 * a22)))
+
+
 def sample_piecewise_constant_scalar_diffusion(n, m, width=0.1, variance = 4.0):
   """Samples a random scalar diffusion field. The field jumps between two values depending on a Gaussian field.
 

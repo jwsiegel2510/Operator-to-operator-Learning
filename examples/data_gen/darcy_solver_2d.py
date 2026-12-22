@@ -247,23 +247,35 @@ def _uniform_grid_solver_scalar_batch(a, f, tol=10e-6, maxiter=None, device=None
   returns:
     solutions with the same shape as f
   """
+  return _uniform_grid_solver_tensor_batch(a, None, a, f, tol, maxiter, device)
+
+
+def _uniform_grid_solver_tensor_batch(a11, a12, a22, f, tol=10e-6, maxiter=None, device=None):
+  """Batched CG for a shared symmetric tensor, with scalar diffusion as a special case."""
   b = _resolve(device)
-  a = b.asarray(a)
   f = b.asarray(f)
   if f.ndim < 2 or min(f.shape[-2:]) < 1:
     raise ValueError("f must have a nonempty 2D interior grid")
   n, m = f.shape[-2:]
-  if a.ndim != 2:
-    raise ValueError("a must be a 2D coefficient array")
-  if not bool(b.xp.isfinite(a).all()):
-    raise ValueError("a must be finite")
-  if bool((a <= 0).any()):
-    raise ValueError("a must be positive")
+  scalar = a11 is a22 and a12 is None
+  a11 = b.asarray(a11)
+  a22 = a11 if scalar else b.asarray(a22)
+  a12 = None if a12 is None else b.asarray(a12)
+  for entry in (a11, a22, a12):
+    if entry is not None and (entry.ndim != 2 or entry.shape != a11.shape
+                              or not bool(b.xp.isfinite(entry).all())):
+      raise ValueError("Coefficient entries must be finite and share one 2D shape")
+  if bool((a11 <= 0).any()) or bool((a22 <= 0).any()) or (
+      a12 is not None and bool((a11 * a22 <= a12 * a12).any())):
+    raise ValueError("The diffusion tensor must be positive definite")
   if not np.isfinite(tol) or tol <= 0:
     raise ValueError("tol must be a positive finite number")
   if maxiter is None:
     maxiter = min(10*n*m, 10000)
-  a_ext = extend_coefficients(a, n, m)
+  a11 = extend_coefficients(a11, n, m)
+  a22 = a11 if scalar else extend_coefficients(a22, n, m)
+  if a12 is not None:
+    a12 = extend_coefficients(a12, n, m, off_diag=True)
 
   # Apply square root laplace preconditioner to f.
   rhs = apply_inverse_square_root_laplace(f)
@@ -277,7 +289,7 @@ def _uniform_grid_solver_scalar_batch(a, f, tol=10e-6, maxiter=None, device=None
   active = residual > target
   iter = 1
   while bool(b.xp.any(active)) and iter <= maxiter:
-    Ap = apply_preconditioned_operator(a_ext, None, a_ext, p)
+    Ap = apply_preconditioned_operator(a11, a12, a22, p)
     denominator = b.xp.mean(p * Ap, axis=axes)
     bad = active & (~b.xp.isfinite(denominator) | (denominator <= 0))
     if bool(b.xp.any(bad)):

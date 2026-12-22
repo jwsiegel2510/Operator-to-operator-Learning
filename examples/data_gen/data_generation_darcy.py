@@ -1,4 +1,4 @@
-"""Generate scalar Darcy training pairs on the unit square, grouped by coefficient."""
+"""Generate scalar or tensor Darcy training pairs on the unit square, grouped by coefficient."""
 
 import argparse
 from pathlib import Path
@@ -7,24 +7,30 @@ import numpy as np
 import torch
 
 if __package__:
-    from .darcy_solver_2d import _uniform_grid_solver_scalar_batch
-    from .random_sampling import sample_gaussian_gp_fft, sample_scalar_diffusion
+    from .darcy_solver_2d import _uniform_grid_solver_scalar_batch, _uniform_grid_solver_tensor_batch
+    from .random_sampling import sample_gaussian_gp_fft, sample_scalar_diffusion, sample_tensor_diffusion
 else:  # Also support running this file directly.
-    from darcy_solver_2d import _uniform_grid_solver_scalar_batch
-    from random_sampling import sample_gaussian_gp_fft, sample_scalar_diffusion
+    from darcy_solver_2d import _uniform_grid_solver_scalar_batch, _uniform_grid_solver_tensor_batch
+    from random_sampling import sample_gaussian_gp_fft, sample_scalar_diffusion, sample_tensor_diffusion
 
 
 def generate_dataset(no_of_operators, no_of_examples=40, *, a_grid=65, f_grid=32,
-                     chunk_size=8, batch_size=None, output_dir="darcy_data"):
+                     chunk_size=8, batch_size=None, output_dir="darcy_data", coefficient_type="scalar"):
     """Save float32 .pt chunks and return their paths.
 
-    For C operators in a chunk, a has shape (C, a_grid, a_grid), and f and u
-    have shape (C, no_of_examples, f_grid, f_grid). Global operator indices
+    For C operators, scalar a has shape (C, a_grid, a_grid). Tensor a has shape
+    (C, 3, a_grid, a_grid) in (a11, a22, a12) order. Both f and u have shape
+    (C, no_of_examples, f_grid, f_grid). Global operator indices
     run from operator_start (inclusive) to operator_end (exclusive).
 
     batch_size limits the examples sampled and solved together per operator.
     By default all examples for one operator are solved in a single batch.
     """
+    if coefficient_type not in ("scalar", "tensor"):
+        raise ValueError("coefficient_type must be scalar or tensor")
+    tensor = coefficient_type == "tensor"
+    sample_coefficient = sample_tensor_diffusion if tensor else sample_scalar_diffusion
+    coefficient_shape = (3, a_grid, a_grid) if tensor else (a_grid, a_grid)
     if batch_size is None:
         batch_size = no_of_examples
     if a_grid < 2 or min(f_grid, no_of_operators, no_of_examples, chunk_size, batch_size) < 1:
@@ -38,12 +44,12 @@ def generate_dataset(no_of_operators, no_of_examples=40, *, a_grid=65, f_grid=32
     paths = []
     for start in range(0, no_of_operators, chunk_size):
         end = min(start + chunk_size, no_of_operators)
-        a = np.empty((end - start, a_grid, a_grid), dtype=np.float32)
+        a = np.empty((end - start, *coefficient_shape), dtype=np.float32)
         f = np.empty((end - start, no_of_examples, f_grid, f_grid), dtype=np.float32)
         u = np.empty_like(f)
 
         for i in range(end - start):
-            a[i] = sample_scalar_diffusion(a_grid, a_grid)
+            a[i] = sample_coefficient(a_grid, a_grid)
             # Solve in float64 using the same coefficient and forcing values we save.
             coefficient = a[i].astype(np.float64)
             for j in range(0, no_of_examples, batch_size):
@@ -54,7 +60,11 @@ def generate_dataset(no_of_operators, no_of_examples=40, *, a_grid=65, f_grid=32
                 )
                 f[i, j:stop] = 2.0 * fields
                 del fields  # Release the float64 batch before the solve.
-                solutions = _uniform_grid_solver_scalar_batch(coefficient, f[i, j:stop])
+                if tensor:
+                    a11, a22, a12 = coefficient
+                    solutions = _uniform_grid_solver_tensor_batch(a11, a12, a22, f[i, j:stop])
+                else:
+                    solutions = _uniform_grid_solver_scalar_batch(coefficient, f[i, j:stop])
                 # CuPy arrays require an explicit transfer back to host memory.
                 u[i, j:stop] = solutions if isinstance(solutions, np.ndarray) else solutions.get()
 
@@ -72,6 +82,7 @@ def generate_dataset(no_of_operators, no_of_examples=40, *, a_grid=65, f_grid=32
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--coefficient-type", choices=("scalar", "tensor"), default="scalar")
     parser.add_argument("--no-of-operators", type=int, required=True)
     parser.add_argument("--no-of-examples", type=int, default=40, help="Forcing–solution pairs per operator")
     parser.add_argument("--a-grid", type=int, default=65, help="Coefficient nodes per axis, including boundaries")
