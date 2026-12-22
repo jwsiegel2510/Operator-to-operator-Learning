@@ -8,6 +8,7 @@
 
 import numpy as np
 import scipy.fft as _scipy_fft
+from functools import lru_cache
 from math import sqrt
 
 _CUPY = None
@@ -41,6 +42,11 @@ class _Backend:
     if self.gpu and self.xp is None:
       raise RuntimeError("A GPU was requested but CuPy or a CUDA device is not available")
     self.workers = workers
+
+  @property
+  def device_id(self):
+    """Separate CPU and per-CUDA-device entries in the multiplier caches."""
+    return self.xp.cuda.runtime.getDevice() if self.gpu else None
 
   # -- allocation -----------------------------------------------------------
   def asarray(self, a):
@@ -79,10 +85,10 @@ class _Backend:
       return self.xp.fft.fft2(a, norm='forward')
     return _scipy_fft.fft2(a, norm='forward', workers=self.workers)
 
-  def ifft(self, a):
+  def ifft(self, a, *, overwrite=False):
     if self.gpu:
       return self.xp.fft.ifft2(a, norm='forward').real
-    return _scipy_fft.ifft2(a, norm='forward', workers=self.workers).real
+    return _scipy_fft.ifft2(a, norm='forward', workers=self.workers, overwrite_x=overwrite).real
 
   def fft1(self, a):
     if self.gpu:
@@ -278,7 +284,7 @@ def _uniform_grid_solver_scalar_batch(a, f, tol=10e-6, maxiter=None, device=None
       raise RuntimeError("CG breakdown: nonfinite residual or nonpositive curvature")
     safe_denominator = b.xp.where(active, denominator, 1.0)
     alpha = b.xp.where(active, rr / safe_denominator, 0.0)
-    u = u + alpha[..., None, None] * p
+    u += alpha[..., None, None] * p
     r_new = r - alpha[..., None, None] * Ap
     rr_new = b.xp.mean(r_new * r_new, axis=axes)
     if bool(b.xp.any(active & (~b.xp.isfinite(rr_new)))):
@@ -299,6 +305,7 @@ def _uniform_grid_solver_scalar_batch(a, f, tol=10e-6, maxiter=None, device=None
 def _next_power_of_two(n):
     return 1 if n <= 1 else 1 << (n - 1).bit_length()
 
+@lru_cache(maxsize=128)
 def _next_fast_size(n):
     """Smallest 5-smooth integer (2^a 3^b 5^c) at least n.
 
@@ -327,6 +334,30 @@ def _signed_frequencies(n):
     k = np.arange(n)
     return np.where(k <= (n - 1) // 2, k, k - n)
 
+def _grid_constant(values, device_id):
+  """Keep cached multipliers on their target device, read-only on CPU."""
+  if device_id is None:
+    values.flags.writeable = False
+    return values
+  cp = _cupy()
+  with cp.cuda.Device(device_id):
+    return cp.asarray(values)
+
+@lru_cache(maxsize=32)
+def _derivative_factors(size, device_id):
+  # Preserve the positive Nyquist frequency for even padded grids.
+  k = np.arange(size)
+  return _grid_constant(1j * np.pi * np.where(k <= size // 2, k, k - size), device_id)
+
+@lru_cache(maxsize=8)
+def _laplace_scaling(n, m, device_id):
+  """Denominators for the nonzero sine modes of the inverse square root."""
+  x = np.arange(1, 2*n + 2)
+  y = np.arange(1, 2*m + 2)
+  x = np.minimum(x, 2*n + 2 - x)
+  y = np.minimum(y, 2*m + 2 - y)
+  return _grid_constant(np.pi * np.sqrt(x[:, None]**2 + y[None, :]**2), device_id)
+
 def apply_preconditioned_operator(a11, a12, a22, u):
   """Applies the Darcy operator, symmetrically preconditioned by the Laplacian. The coefficients a are
      assumed to already be extended to a large enough grid by the function extend_coefficients below.
@@ -342,45 +373,46 @@ def apply_preconditioned_operator(a11, a12, a22, u):
   b = _backend_of(u)
   n, m = u.shape[-2:]
 
-  # Apply right preconditioner matrix.
-  u1 = apply_inverse_square_root_laplace(u)
-
-  # Extend u1 antisymmetrically.
-  extended_grid_u1 = extend_antisymmetrically(u1)
-
-  # Evaluate the Fourier transform and extend to a large enough grid to allow multiplication.
-  fft_u1 = b.fft(extended_grid_u1)
-
+  # Only private FFT temporaries are overwritten. The inputs and the
+  # broadcast derivative factors are shared across CG iterations.
   large_n = _next_fast_size(4*n + 7)
   large_m = _next_fast_size(4*m + 7)
+  device_id = b.device_id
+  factx = _derivative_factors(large_n, device_id)[:, None]
+  facty = _derivative_factors(large_m, device_id)[None, :]
 
-  fft_u1 = extend_fft(fft_u1, large_n, large_m)
+  extended = extend_antisymmetrically(apply_inverse_square_root_laplace(u))
+  fft_u1 = extend_fft(b.fft(extended), large_n, large_m)
+  del extended
+  grad_x = b.ifft(fft_u1 * factx, overwrite=True)
+  fft_u1 *= facty
+  grad_y = b.ifft(fft_u1, overwrite=True)
+  del fft_u1
 
-  # Calculate the gradient of the extended u1 and move to real space.
-  x_factors = np.pi * 1.0j * np.minimum(np.arange(large_n), np.arange(large_n,0,-1)) * np.where(np.arange(large_n) > np.arange(large_n,0,-1), -1.0, 1.0)
-  y_factors = np.pi * 1.0j * np.minimum(np.arange(large_m), np.arange(large_m,0,-1)) * np.where(np.arange(large_m) > np.arange(large_m,0,-1), -1.0, 1.0)
-  factx, facty = b.meshgrid(_to_backend(b, x_factors), _to_backend(b, y_factors))
-  grad_u1_x = b.ifft(fft_u1 * factx)
-  grad_u1_y = b.ifft(fft_u1 * facty)
-
-  # Multiply the gradients with the coefficients a in real space.
+  # With no cross term each gradient can hold its own flux.
   if a12 is None:
-    out_grad_u1_x = a11 * grad_u1_x
-    out_grad_u1_y = a22 * grad_u1_y
+    grad_x *= a11
+    grad_y *= a22
   else:
-    out_grad_u1_x = a11 * grad_u1_x + a12 * grad_u1_y
-    out_grad_u1_y = a12 * grad_u1_x + a22 * grad_u1_y
+    grad_x, grad_y = (a11 * grad_x + a12 * grad_y,
+                      a12 * grad_x + a22 * grad_y)
 
-  # Return to Fourier space and calculate the negative divergence.
-  new_fft_x = b.fft(out_grad_u1_x)
-  new_fft_y = b.fft(out_grad_u1_y)
-  out_fft = -1.0 * (factx * new_fft_x + facty * new_fft_y)
+  flux_x = b.fft(grad_x)
+  del grad_x
+  flux_y = b.fft(grad_y)
+  del grad_y
 
-  # Project back onto the original space of trigonometric polynomials.
-  out_fft = project_fft(out_fft, 2*n + 2, 2*m + 2)
+  # Form the negative divergence only in the four retained Fourier blocks.
+  # This avoids allocating a full padded divergence spectrum.
+  out_fft = b.complex_zeros(u.shape[:-2] + (2*n+2, 2*m+2))
+  for x in _mode_slices(2*n+2):
+    for y in _mode_slices(2*m+2):
+      out_fft[..., x, y] -= (flux_x[..., x, y] * factx[x, :] +
+                             flux_y[..., x, y] * facty[:, y])
+  del flux_x, flux_y
 
   # Project onto the sin space (of antisymmetric functions on the larger grid).
-  extended_out_u = b.ifft(out_fft)
+  extended_out_u = b.ifft(out_fft, overwrite=True)
   pp = extended_out_u[..., 1:n+1, 1:m+1]
   nn = b.flip(b.flip(extended_out_u[..., n+2:, m+2:], -2), -1)
   pn = b.flip(extended_out_u[..., 1:n+1, m+2:], -1)
@@ -570,6 +602,11 @@ def extend_fft(u_fft, n, m):
 
   return extended_fft
 
+def _mode_slices(size):
+  """For even sizes both signs of the Nyquist mode contribute to one slot."""
+  half = size // 2
+  return (slice(0, half + 1), slice(-half, None)) if half else (slice(0, 1),)
+
 def project_fft(u_fft, n, m):
   """Projects the Fourier transform of a function u onto the space spanned by n x m Fourier frequencies.
      Leading dimensions of u_fft are batched.
@@ -583,17 +620,9 @@ def project_fft(u_fft, n, m):
   """
   b = _backend_of(u_fft)
   projected_fft = b.complex_zeros(u_fft.shape[:-2] + (n, m))
-  
-  # Determine the smallest odd numbers larger than n and m.
-  n_odd = 2 * (n // 2) + 1
-  m_odd = 2 * (m // 2) + 1
-
-  # Fill in the frequencies. For even n or m, the middle frequency is hit twice.
-  projected_fft[..., 0:n_odd // 2 + 1, 0:m_odd // 2 + 1] += u_fft[..., 0:n_odd // 2 + 1, 0:m_odd // 2 + 1]
-  projected_fft[..., 0:n_odd // 2 + 1, :-(m_odd // 2)-1:-1] += u_fft[..., 0:n_odd // 2 + 1, :-(m_odd // 2)-1:-1]
-  projected_fft[..., :-(n_odd // 2)-1:-1, 0:m_odd // 2 + 1] += u_fft[..., :-(n_odd // 2)-1:-1, 0:m_odd // 2 + 1]
-  projected_fft[..., :-(n_odd // 2)-1:-1, :-(m_odd // 2)-1:-1] += u_fft[..., :-(n_odd // 2)-1:-1, :-(m_odd // 2)-1:-1]
-
+  for x in _mode_slices(n):
+    for y in _mode_slices(m):
+      projected_fft[..., x, y] += u_fft[..., x, y]
   return projected_fft
 
 def apply_inverse_square_root_laplace(u):
@@ -615,14 +644,10 @@ def apply_inverse_square_root_laplace(u):
   # Evaluate the Fourier transform and apply the appropriate multiplier. Since the multiplier is symmetric
   # no extension to an odd grid is necessary.
   fourier_transform = b.fft(extended_grid)
-  x_factors = np.minimum(np.arange(2*n+2), np.arange(2*n+2,0,-1))
-  y_factors = np.minimum(np.arange(2*m+2), np.arange(2*m+2,0,-1))
-  xf, yf = b.meshgrid(_to_backend(b, x_factors), _to_backend(b, y_factors))
-  scaling_factors = np.pi * b.xp.sqrt(xf * xf + yf * yf)
-  fourier_transform[..., 1:, 1:] = fourier_transform[..., 1:, 1:] / scaling_factors[1:, 1:]
+  fourier_transform[..., 1:, 1:] /= _laplace_scaling(n, m, b.device_id)
 
   # Invert the Fourier transform and extract the function.
-  inverse_transform = b.ifft(fourier_transform)
+  inverse_transform = b.ifft(fourier_transform, overwrite=True)
   return inverse_transform[..., 1:n+1, 1:m+1]
 
 if __name__ == '__main__':

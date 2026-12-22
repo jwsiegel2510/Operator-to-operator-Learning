@@ -2,6 +2,8 @@
 #
 # Generates random diffusion coefficients and RHS for the darcy equation and for the Calderon problem.
 
+from functools import lru_cache
+
 import numpy as np
 
 def sample_gaussian_field(n, m, width=0.1, variance = 1.0):
@@ -34,8 +36,10 @@ def sample_scalar_diffusion(n, m, width_smooth=0.2, width_rough=0.025, variance 
   returns:
     sample from the Gaussian field.
   """
-  a_1 = sample_gaussian_field(n, m, width=width_smooth, variance = variance)
-  a_2 = sample_gaussian_field(n, m, width=width_smooth, variance = variance)
+  _, _, smooth = sample_gaussian_gp_fft(
+      n, m, dx=1.0 / n, dy=1.0 / m, length_scale=(width_smooth, width_smooth),
+      variance=variance, n_samples=2)
+  a_1, a_2 = smooth
   a_choice = sample_gaussian_field(n, m, width=width_rough, variance = 1.0)
   return np.where(a_choice >= 0, np.exp(a_1 - spread), np.exp(a_2 + spread))
 
@@ -52,6 +56,49 @@ def sample_piecewise_constant_scalar_diffusion(n, m, width=0.1, variance = 4.0):
   """
   a_choice = sample_gaussian_field(n, m, width=width, variance = 1.0)
   return np.where(a_choice >= 0, np.exp(-1.0 * variance), np.exp(variance))
+
+
+@lru_cache(maxsize=8)
+def _covariance_sqrt_spectrum(nx, ny, dx, dy, ell_x, ell_y, variance, max_embedding_attempts):
+    """Cache only the deterministic filter, independent of sample count and RNG."""
+    # Embedding dimensions must be large enough that every displacement
+    # within the requested grid appears without periodic wrap-around.
+    mx = _next_power_of_two(max(1, 2 * (nx - 1)))
+    my = _next_power_of_two(max(1, 2 * (ny - 1)))
+
+    for _ in range(max_embedding_attempts):
+        # Wrapped displacements on the embedding grid.
+        ix = np.minimum(np.arange(mx), mx - np.arange(mx))
+        iy = np.minimum(np.arange(my), my - np.arange(my))
+
+        rx = dx * ix[:, None]
+        ry = dy * iy[None, :]
+
+        # First row/column of the block-circulant covariance matrix.
+        covariance_lags = variance * np.exp(
+            -0.5 * ((rx / ell_x) ** 2 + (ry / ell_y) ** 2)
+        )
+
+        # Eigenvalues of the circulant covariance matrix.
+        eigenvalues = np.fft.fft2(covariance_lags).real
+
+        scale = max(np.max(eigenvalues), 1.0)
+        tolerance = 1e-12 * scale
+
+        if np.min(eigenvalues) >= -tolerance:
+            spectrum = np.maximum(eigenvalues, 0.0)
+            np.sqrt(spectrum, out=spectrum)
+            spectrum.flags.writeable = False
+            return spectrum
+
+        # A larger embedding often removes negative eigenvalues.
+        mx *= 2
+        my *= 2
+
+    raise RuntimeError(
+        "Could not find a positive-semidefinite circulant embedding. "
+        "Try increasing max_embedding_attempts."
+    )
 
 
 def sample_gaussian_gp_fft(
@@ -95,45 +142,9 @@ def sample_gaussian_gp_fft(
     if ell_x <= 0 or ell_y <= 0:
         raise ValueError("Length scales must be positive.")
 
-    # Embedding dimensions must be large enough that every displacement
-    # within the requested grid appears without periodic wrap-around.
-    mx = _next_power_of_two(max(1, 2 * (nx - 1)))
-    my = _next_power_of_two(max(1, 2 * (ny - 1)))
-
-    eigenvalues = None
-
-    for _ in range(max_embedding_attempts):
-        # Wrapped displacements on the embedding grid.
-        ix = np.minimum(np.arange(mx), mx - np.arange(mx))
-        iy = np.minimum(np.arange(my), my - np.arange(my))
-
-        rx = dx * ix[:, None]
-        ry = dy * iy[None, :]
-
-        # First row/column of the block-circulant covariance matrix.
-        covariance_lags = variance * np.exp(
-            -0.5 * ((rx / ell_x) ** 2 + (ry / ell_y) ** 2)
-        )
-
-        # Eigenvalues of the circulant covariance matrix.
-        eigenvalues = np.fft.fft2(covariance_lags).real
-
-        scale = max(np.max(eigenvalues), 1.0)
-        tolerance = 1e-12 * scale
-
-        if np.min(eigenvalues) >= -tolerance:
-            eigenvalues = np.maximum(eigenvalues, 0.0)
-            break
-
-        # A larger embedding often removes negative eigenvalues.
-        mx *= 2
-        my *= 2
-    else:
-        raise RuntimeError(
-            "Could not find a positive-semidefinite circulant embedding. "
-            "Try increasing max_embedding_attempts."
-        )
-
+    sqrt_spectrum = _covariance_sqrt_spectrum(
+        nx, ny, dx, dy, ell_x, ell_y, variance, max_embedding_attempts)
+    mx, my = sqrt_spectrum.shape
     rng = np.random.default_rng(seed)
 
     # Filtering real white noise by sqrt of the covariance spectrum produces
@@ -141,15 +152,16 @@ def sample_gaussian_gp_fft(
     white_noise = rng.standard_normal((n_samples, mx, my))
 
     spectrum = np.fft.fft2(white_noise, axes=(-2, -1))
-    spectrum *= np.sqrt(eigenvalues)[None, :, :]
+    del white_noise
+    spectrum *= sqrt_spectrum
 
     embedded_samples = np.fft.ifft2(
         spectrum,
         axes=(-2, -1),
     ).real
 
-    # Crop the requested nonperiodic grid from the embedding.
-    samples = embedded_samples[:, :nx, :ny]
+    # A view would keep the full complex embedding alive for each sample.
+    samples = embedded_samples[:, :nx, :ny].copy()
 
     x = dx * np.arange(nx)
     y = dy * np.arange(ny)
