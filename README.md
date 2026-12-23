@@ -16,6 +16,27 @@ python -m examples.data_gen.data_generation_darcy \
     --no-of-operators 100 --no-of-examples 40 --output-dir darcy_data
 ```
 
+The [Colab notebook](examples/colab_fnosets_darcy.ipynb) starts with the
+smooth preset below. Rerun its settings and data preparation cells after
+changing a parameter. The notebook uses separate cache folders for each
+sampling configuration. Change `tag` for another draw with the same parameters.
+
+```bash
+python -m examples.data_gen.data_generation_darcy \
+    --no-of-operators 100 --no-of-examples 40 --output-dir darcy_smooth \
+    --coefficient-distribution smooth --a-variance 0.36 --a-width 0.15 \
+    --f-variance 9 --f-length-scale 0.15
+```
+
+Smooth coefficients use `a = exp(g)` with a zero-mean Gaussian field `g`.
+The CLI defaults to `discontinuous`, switching between two independent log
+fields with offsets of ±3 (`--spread`) and switching width 0.025
+(`--width-rough`). In both cases `--a-variance` and `--a-width` describe the
+Gaussian fields before exponentiation (CLI defaults 0.5 and 0.2). For tensors,
+these settings apply to both diagonal fields. The forcing variance and
+correlation length default to 4 and 0.4. All variances are squared standard
+deviations.
+
 Train with either loss. Using the same seed, data, and sampling parameters
 keeps the operator splits and evaluation examples identical across runs.
 

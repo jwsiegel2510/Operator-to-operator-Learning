@@ -15,7 +15,9 @@ else:  # Also support running this file directly.
 
 
 def generate_dataset(no_of_operators, no_of_examples=40, *, a_grid=65, f_grid=32,
-                     chunk_size=8, batch_size=None, output_dir="darcy_data", coefficient_type="scalar"):
+                     chunk_size=8, batch_size=None, output_dir="darcy_data", coefficient_type="scalar",
+                     coefficient_distribution="discontinuous", a_variance=0.5, a_width=0.2,
+                     f_variance=4.0, f_length_scale=0.4, width_rough=0.025, spread=3.0):
     """Save float32 .pt chunks and return their paths.
 
     For C operators, scalar a has shape (C, a_grid, a_grid). Tensor a has shape
@@ -25,9 +27,21 @@ def generate_dataset(no_of_operators, no_of_examples=40, *, a_grid=65, f_grid=32
 
     batch_size limits the examples sampled and solved together per operator.
     By default all examples for one operator are solved in a single batch.
+
+    a_variance and a_width control the Gaussian log-coefficient field(s).
+    f_variance and f_length_scale control the forcing directly.
     """
     if coefficient_type not in ("scalar", "tensor"):
         raise ValueError("coefficient_type must be scalar or tensor")
+    if coefficient_distribution not in ("smooth", "discontinuous"):
+        raise ValueError("coefficient_distribution must be smooth or discontinuous")
+    for name, value in (("a_variance", a_variance), ("f_variance", f_variance), ("spread", spread)):
+        if not np.isfinite(value) or value < 0:
+            raise ValueError(f"{name} must be finite and nonnegative")
+    for name, value in (("a_width", a_width), ("f_length_scale", f_length_scale),
+                        ("width_rough", width_rough)):
+        if not np.isfinite(value) or value <= 0:
+            raise ValueError(f"{name} must be finite and positive")
     tensor = coefficient_type == "tensor"
     sample_coefficient = sample_tensor_diffusion if tensor else sample_scalar_diffusion
     coefficient_shape = (3, a_grid, a_grid) if tensor else (a_grid, a_grid)
@@ -49,16 +63,20 @@ def generate_dataset(no_of_operators, no_of_examples=40, *, a_grid=65, f_grid=32
         u = np.empty_like(f)
 
         for i in range(end - start):
-            a[i] = sample_coefficient(a_grid, a_grid)
+            a[i] = sample_coefficient(
+                a_grid, a_grid, distribution=coefficient_distribution,
+                variance=a_variance, width_smooth=a_width, width_rough=width_rough, spread=spread,
+            )
             # Solve in float64 using the same coefficient and forcing values we save.
             coefficient = a[i].astype(np.float64)
             for j in range(0, no_of_examples, batch_size):
                 stop = min(j + batch_size, no_of_examples)
                 _, _, fields = sample_gaussian_gp_fft(
                     f_grid, f_grid, dx=1.0 / f_grid, dy=1.0 / f_grid,
-                    length_scale=(0.4, 0.4), n_samples=stop - j,
+                    length_scale=(f_length_scale, f_length_scale), variance=f_variance,
+                    n_samples=stop - j,
                 )
-                f[i, j:stop] = 2.0 * fields
+                f[i, j:stop] = fields
                 del fields  # Release the float64 batch before the solve.
                 if tensor:
                     a11, a22, a12 = coefficient
@@ -83,6 +101,14 @@ def generate_dataset(no_of_operators, no_of_examples=40, *, a_grid=65, f_grid=32
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--coefficient-type", choices=("scalar", "tensor"), default="scalar")
+    parser.add_argument("--coefficient-distribution", choices=("smooth", "discontinuous"),
+                        default="discontinuous")
+    parser.add_argument("--a-variance", type=float, default=0.5, help="Variance before exponentiation")
+    parser.add_argument("--a-width", type=float, default=0.2, help="Log-coefficient correlation length")
+    parser.add_argument("--f-variance", type=float, default=4.0, help="Forcing variance")
+    parser.add_argument("--f-length-scale", type=float, default=0.4, help="Forcing correlation length")
+    parser.add_argument("--width-rough", type=float, default=0.025, help="Switching field correlation length")
+    parser.add_argument("--spread", type=float, default=3.0, help="Log offset in each discontinuous regime")
     parser.add_argument("--no-of-operators", type=int, required=True)
     parser.add_argument("--no-of-examples", type=int, default=40, help="Forcing–solution pairs per operator")
     parser.add_argument("--a-grid", type=int, default=65, help="Coefficient nodes per axis, including boundaries")

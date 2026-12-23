@@ -6,6 +6,7 @@ import numpy as np
 import torch
 
 from examples.data_gen import data_generation_darcy as generator
+from examples.data_gen import random_sampling
 from examples.data_gen import uniform_grid_solver_scalar
 
 
@@ -37,3 +38,36 @@ class TestDarcyGeneration(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             with self.assertRaises(ValueError):
                 generator.generate_dataset(1, batch_size=0, output_dir=directory)
+
+    def test_smooth_log_field_and_forcing_parameters(self):
+        log_a = np.full((9, 9), 0.6)
+        fields = np.full((2, 4, 4), 3.0)
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(random_sampling, "sample_gaussian_field", return_value=log_a) as draw_a, \
+                patch.object(generator, "sample_gaussian_gp_fft", return_value=(None, None, fields)) as draw_f:
+            path, = generator.generate_dataset(
+                1, 2, a_grid=9, f_grid=4, coefficient_distribution="smooth",
+                a_variance=0.36, a_width=0.15, f_variance=9.0, f_length_scale=0.15,
+                output_dir=directory,
+            )
+            draw_a.assert_called_once_with(9, 9, width=0.15, variance=0.36)
+            self.assertEqual(draw_f.call_args.kwargs["variance"], 9.0)
+            self.assertEqual(draw_f.call_args.kwargs["length_scale"], (0.15, 0.15))
+            chunk = torch.load(path, weights_only=True)
+            np.testing.assert_allclose(chunk["a"][0].numpy(), np.exp(log_a))
+            np.testing.assert_array_equal(chunk["f"][0].numpy(), fields)
+
+    def test_distribution_controls_both_tensor_diagonals(self):
+        for distribution in ("smooth", "discontinuous"):
+            a11, a22, a12 = random_sampling.sample_tensor_diffusion(
+                9, 9, distribution=distribution, variance=0, spread=1.5)
+            for diagonal in (a11, a22):
+                expected = 0.0 if distribution == "smooth" else 1.5
+                np.testing.assert_allclose(np.abs(np.log(diagonal)), expected)
+            self.assertTrue(np.all(a11 * a22 > a12**2))
+
+    def test_invalid_sampling_settings(self):
+        for key, value in [("coefficient_distribution", "other"), ("a_width", 0),
+                           ("a_variance", -1), ("f_length_scale", -0.1), ("f_variance", np.nan)]:
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
+                generator.generate_dataset(1, **{key: value})
