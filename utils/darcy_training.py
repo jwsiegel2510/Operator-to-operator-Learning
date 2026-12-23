@@ -39,6 +39,8 @@ def run_epoch(model, loader, loss_fn, device, optimizer=None):
 def train_darcy(args, *, inverse):
     if args.epochs < 1 or args.lr <= 0:
         raise ValueError("epochs and lr must be positive")
+    if args.scheduler == "cosine" and (args.epochs < 2 or not 0 <= args.min_lr <= args.lr):
+        raise ValueError("Cosine scheduling needs at least two epochs and 0 <= min_lr <= lr")
     output_dir = Path(args.output_dir)
     checkpoint = output_dir / "best.pt"
     if any((output_dir / name).exists() for name in ("run.json", "metrics.json", "best.pt")):
@@ -68,7 +70,12 @@ def train_darcy(args, *, inverse):
         model = FNOSets(**model_config)
         loss_fn = LOSSES[args.loss]
     model = model.to(args.device)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    scheduler = None
+    if args.scheduler == "cosine":
+        # The first and last training epochs use lr and min_lr respectively.
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+            optimizer, T_max=args.epochs - 1, eta_min=args.min_lr)
 
     output_dir.mkdir(parents=True, exist_ok=True)
     config = {"args": vars(args), "model_config": model_config, "operator_ids": splits}
@@ -78,15 +85,18 @@ def train_darcy(args, *, inverse):
     best_val = float("inf")
     history = []
     for epoch in range(1, args.epochs + 1):
+        lr = optimizer.param_groups[0]["lr"]
         train_loss = run_epoch(model, loaders["train"], loss_fn, args.device, optimizer)
         val_loss = run_epoch(model, loaders["val"], loss_fn, args.device)
-        history.append({"epoch": epoch, "train": train_loss, "val": val_loss})
+        history.append({"epoch": epoch, "lr": lr, "train": train_loss, "val": val_loss})
         if val_loss < best_val:
             best_val = val_loss
             torch.save({"model_config": model_config, "model_state_dict": model.state_dict(),
                         "epoch": epoch, "loss": args.loss, "val_loss": val_loss}, checkpoint)
-        print(f"Epoch {epoch}/{args.epochs} relative {args.loss.upper()} "
+        print(f"Epoch {epoch}/{args.epochs} lr={lr:.6g} relative {args.loss.upper()} "
               f"train={train_loss:.6g} val={val_loss:.6g}", flush=True)
+        if scheduler is not None and epoch < args.epochs:
+            scheduler.step()
 
     best = torch.load(checkpoint, map_location="cpu", weights_only=True)
     model.load_state_dict(best["model_state_dict"])
@@ -105,6 +115,9 @@ def training_parser(description, output_dir):
     parser.add_argument("--loss", type=str.lower, choices=LOSSES, default="l2")
     parser.add_argument("--epochs", type=int, default=30)
     parser.add_argument("--lr", type=float, default=1e-3)
+    parser.add_argument("--scheduler", choices=("constant", "cosine"), default="constant")
+    parser.add_argument("--min-lr", type=float, default=1e-6, help="Final learning rate for cosine")
+    parser.add_argument("--weight-decay", type=float, default=0.01, help="AdamW weight decay")
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--n-context", type=int, default=8)
     parser.add_argument("--samples-per-operator", type=int, default=5)

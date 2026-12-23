@@ -42,7 +42,35 @@ for all options.
 | `--n-modes` | 12 12 | Fourier modes along each axis |
 | `--encoder-layers`, `--decoder-layers` | 4 each | FNO blocks per branch |
 | `--epochs`, `--lr` | 30, 0.001 | AdamW training settings |
+| `--scheduler`, `--min-lr` | constant, 0.000001 | Use `cosine` to decay from the initial rate to the minimum over the training epochs |
+| `--weight-decay` | 0.01 | AdamW weight decay |
 | `--loss` | l2 | Relative L2 or H1 for training, validation, and testing |
+
+For example, append `--scheduler cosine --min-lr 1e-6` to either training
+command. Each epoch's learning rate is recorded in `metrics.json`.
+
+## Evaluate context size and operator swaps
+
+Run both diagnostics on an existing forward checkpoint with its original chunks.
+
+```bash
+python examples/evaluate_fnosets_context.py --run-dir runs/darcy_l2 \
+    --data-dir darcy_data --context-sizes 1 2 4 8 16 24 32 --repeats 5
+```
+
+The evaluator reads the saved split from `run.json` and the weights from
+`best.pt`. It uses each forcing as a query, samples a random order of the other
+pairs for each draw, and uses nested prefixes of that order for the context
+sizes. The maximum size is one less than the number of pairs per operator.
+The mismatched condition uses intact pairs from a different training operator.
+The query and target stay fixed across both conditions.
+
+The printed table summarizes the per-query records in `context_eval.csv` in
+the run folder. Use `--output` to save a different CSV. The matched and
+mismatched columns are mean relative L2 errors. A positive `delta_l2` means
+swapping operators hurt accuracy. `prediction_change` is the L2 distance
+between predictions divided by the target L2 norm. The training split can
+include queries used during optimization.
 
 ## Sampling and prediction
 

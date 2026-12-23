@@ -80,7 +80,14 @@ class TestDarcyTraining(unittest.TestCase):
                         "--n-modes", "2", "2", "--hidden-channels", "4",
                         "--encoder-layers", "1", "--decoder-layers", "1", "--device", "cpu",
                     ])
+                    if loss == "l2":
+                        args.epochs = 3
+                        args.scheduler = "cosine"
+                        args.min_lr = 1e-5
                     metrics = train(args)
+                    rates = [item["lr"] for item in metrics["history"]]
+                    expected = [1e-3, 0.000505, 1e-5] if loss == "l2" else [1e-3]
+                    torch.testing.assert_close(rates, expected)
                     self.assertEqual(metrics, json.loads((output / "metrics.json").read_text()))
                     split = json.loads((output / "run.json").read_text())["operator_ids"]
                     self.assertEqual(split, split_operators(range(5)))
