@@ -12,6 +12,9 @@ from utils.darcy_training import train_darcy, training_parser
 def parse_args(argv=None):
     parser = training_parser(__doc__, "runs/fnosets_inverse")
     parser.add_argument("--coefficient-type", choices=("scalar", "tensor"), default="scalar")
+    parser.add_argument("--output-activation", choices=("identity", "softplus"), default="identity",
+                        help="Use identity for unconstrained outputs or softplus for positive "
+                             "scalars and positive definite tensors")
     return parser.parse_args(argv)
 
 

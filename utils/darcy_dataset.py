@@ -69,6 +69,38 @@ def split_operators(operators, seed=0, val_fraction=0.1, test_fraction=0.1):
     return {"train": ids[n_val + n_test:], "val": ids[:n_val], "test": ids[n_val:n_val + n_test]}
 
 
+def fit_normalization(operators, train_ids, *, inverse=False):
+    """Fit global sample statistics once, streaming the training operators in file order."""
+    ids = sorted(train_ids)
+
+    def statistics(field):
+        count = 0
+        mean = m2 = 0.0
+        for index in ids:
+            values = getattr(operators[index], field)
+            channels = values.size(0) if field == "a" and values.ndim == 3 else 1
+            # Merge per-operator moments in double precision. Each coefficient
+            # contributes once, regardless of how many pairs were generated.
+            values = values.reshape(channels, -1).double()
+            variance, local_mean = torch.var_mean(values, dim=1, correction=0)
+            n = values.size(1)
+            delta = local_mean - mean
+            total = count + n
+            mean = mean + delta * (n / total)
+            m2 = m2 + variance * n + delta.square() * (count * n / total)
+            count = total
+        if count < 2:
+            raise ValueError(f"Need at least two training values for {field}")
+        std = (m2 / (count - 1)).sqrt()
+        if not (torch.isfinite(mean).all() and torch.isfinite(std).all()):
+            raise ValueError(f"Nonfinite training statistics for {field}")
+        # A constant channel only needs centering.
+        return {"mean": mean.tolist(), "std": torch.where(std > 0, std, 1.0).tolist()}
+
+    fields = ("f", "u", "a") if inverse else ("f", "u")
+    return {field: statistics(field) for field in fields}
+
+
 class DarcyDataset(Dataset):
     """Draw several context/query samples per operator per pass.
 

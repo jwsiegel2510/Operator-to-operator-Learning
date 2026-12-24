@@ -5,7 +5,9 @@ from pathlib import Path
 import torch
 from torch.utils.data import DataLoader
 
-from utils.darcy_dataset import DarcyDataset, load_darcy_chunks, split_operators
+from utils.darcy_dataset import (DarcyDataset, DarcyOperator, fit_normalization,
+                                 load_darcy_chunks, split_operators)
+from utils.darcy_losses import LOSSES
 
 
 def write_chunk(directory, start, end):
@@ -32,6 +34,20 @@ class TestDarcyDataset(unittest.TestCase):
         self.assertEqual(split, split_operators(self.operators, seed=42))
         self.assertEqual([len(split[k]) for k in ("train", "val", "test")], [8, 1, 1])
         self.assertEqual(sorted(split["train"] + split["val"] + split["test"]), list(range(10)))
+
+    def test_global_statistics_use_all_training_pairs_and_one_coefficient_per_operator(self):
+        # Different pair counts should affect forcing/solution statistics only.
+        for i in (0, 1):
+            a, f, u = self.operators[i]
+            self.operators[i] = DarcyOperator(torch.stack([a, 3 * a, a * 0]), f[i:], u[i:])
+        stats = fit_normalization(self.operators, [1, 0], inverse=True)
+        for field in ("f", "u", "a"):
+            values = torch.cat([getattr(self.operators[i], field).reshape(3 if field == "a" else 1, -1)
+                                for i in (0, 1)], dim=1)
+            expected = values.std(dim=1)
+            expected[expected == 0] = 1
+            torch.testing.assert_close(torch.tensor(stats[field]["mean"]), values.mean(dim=1))
+            torch.testing.assert_close(torch.tensor(stats[field]["std"]), expected)
 
     def test_shuffled_samples_keep_pairs_and_queries_within_operator(self):
         dataset = DarcyDataset(self.operators, [2, 9], n_context=4, samples_per_operator=5)
@@ -85,6 +101,14 @@ class TestDarcyTraining(unittest.TestCase):
                         args.scheduler = "cosine"
                         args.min_lr = 1e-5
                     metrics = train(args)
+                    self.assertEqual(args.weight_decay, 1e-4)
+                    self.assertEqual(args.channel_mlp_expansion, 2.0)
+                    self.assertTrue(args.normalize)
+                    for row in metrics["history"]:
+                        self.assertEqual(row["train"], row["train_" + loss])
+                        self.assertEqual(row["val"], row["val_" + loss])
+                    self.assertEqual(metrics["best_val"], min(r["val"] for r in metrics["history"]))
+                    self.assertEqual(metrics["test"], metrics["test_" + loss])
                     rates = [item["lr"] for item in metrics["history"]]
                     expected = [1e-3, 0.000505, 1e-5] if loss == "l2" else [1e-3]
                     torch.testing.assert_close(rates, expected)
@@ -96,3 +120,19 @@ class TestDarcyTraining(unittest.TestCase):
                     self.assertEqual(best["val_loss"], metrics["best_val"])
                     model = FNOSets(**best["model_config"])
                     model.load_state_dict(best["model_state_dict"])
+                    for branch in (model.f_context_encoder, model.u_context_encoder,
+                                   model.f_query_encoder, model.decoder):
+                        self.assertEqual(branch.fno_blocks.channel_mlp[0].fcs[0].out_channels, 8)
+                    operators = load_darcy_chunks(directory)
+                    self.assertEqual(best["model_config"]["normalization"],
+                                     fit_normalization(operators, split["train"]))
+                    model.eval()
+                    for name, prefix in (("val", "best_val"), ("test", "test")):
+                        data = DarcyDataset(operators, split[name], 2, 2, fixed_seed=args.seed)
+                        batch = next(iter(DataLoader(data, batch_size=2)))
+                        target = batch.pop("y")
+                        with torch.no_grad():
+                            prediction = model(**batch)
+                        for key, metric in LOSSES.items():
+                            self.assertAlmostEqual(metrics[prefix + "_" + key],
+                                                   metric(prediction, target).item(), places=5)

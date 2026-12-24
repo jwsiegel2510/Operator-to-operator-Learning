@@ -9,13 +9,14 @@ relative_l2 = LpLoss(d=2, p=2, reduction="mean")
 _h1 = H1Loss(d=2, reduction="mean", periodic_in_x=False, periodic_in_y=False)
 
 
-def relative_h1(prediction, target):
-    """Restore zero Dirichlet boundaries before taking nonperiodic differences."""
+def relative_h1(prediction, target, *, boundary=0.0):
+    """Restore the Dirichlet value in the same units as the interior field."""
     h, w = target.shape[-2:]
     if min(h, w) < 2:
         raise ValueError("H1 needs at least two interior nodes per axis for its boundary stencil")
     spacing = [1.0 / (h + 1), 1.0 / (w + 1)]
-    return _h1(pad(prediction, (1, 1, 1, 1)), pad(target, (1, 1, 1, 1)),
+    return _h1(pad(prediction, (1, 1, 1, 1), value=boundary),
+               pad(target, (1, 1, 1, 1), value=boundary),
                quadrature=spacing)
 
 

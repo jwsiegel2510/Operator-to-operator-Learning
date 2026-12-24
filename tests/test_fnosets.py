@@ -37,6 +37,15 @@ class TestFNOSets(unittest.TestCase):
         restored.load_state_dict(self.model.state_dict())
         torch.testing.assert_close(restored(self.f, self.u, self.query), prediction)
 
+    @torch.no_grad()
+    def test_normalization_matches_manually_standardized_forward(self):
+        normalized = FNOSets(n_modes=(4, 4), hidden_channels=4, encoder_layers=1, decoder_layers=1,
+                             normalization={"f": {"mean": [1.0], "std": [2.0]},
+                                            "u": {"mean": [-3.0], "std": [0.5]}})
+        normalized.load_state_dict(self.model.state_dict())
+        expected = self.model((self.f - 1) / 2, (self.u + 3) / 0.5, (self.query - 1) / 2)
+        torch.testing.assert_close(normalized(self.f, self.u, self.query), expected * 0.5 - 3)
+
     def test_invalid_context(self):
         with self.assertRaises(ValueError):
             self.model(self.f[:, :0], self.u[:, :0], self.query)

@@ -62,10 +62,12 @@ for all options.
 | `--hidden-channels` | 32 | Width of the spatial latent fields |
 | `--n-modes` | 12 12 | Fourier modes along each axis |
 | `--encoder-layers`, `--decoder-layers` | 4 each | FNO blocks per branch |
-| `--epochs`, `--lr` | 30, 0.001 | AdamW training settings |
+| `--channel-mlp-expansion` | 2.0 | Hidden width multiplier for channel MLPs in every FNO branch |
+| `--normalize` / `--no-normalize` | enabled | Standardize inputs and targets with training statistics |
+| `--epochs`, `--lr` | 30, 0.001 | `neuralop.training.AdamW` training settings |
 | `--scheduler`, `--min-lr` | constant, 0.000001 | Use `cosine` to decay from the initial rate to the minimum over the training epochs |
-| `--weight-decay` | 0.01 | AdamW weight decay |
-| `--loss` | l2 | Relative L2 or H1 for training, validation, and testing |
+| `--weight-decay` | 0.0001 | AdamW weight decay |
+| `--loss` | l2 | Relative L2 or H1 for optimization and checkpoint selection. Both are reported. |
 
 For example, append `--scheduler cosine --min-lr 1e-6` to either training
 command. Each epoch's learning rate is recorded in `metrics.json`.
@@ -110,6 +112,13 @@ Three independently parameterized FNO encoders process the context forcings,
 context solutions, and query. A pointwise MLP mixes each pair before averaging
 over N. An FNO decoder combines this spatial mean with the encoded query.
 
+Both scripts compute one global mean and sample standard deviation for each
+of `f` and `u` across all training pairs. Inverse training also computes these
+statistics for each channel of `a`, counting each training operator once.
+Validation and test use the same statistics. Training optimizes the chosen
+loss on standardized targets. Pass raw fields to the saved model and it
+returns predictions in physical units. Use `--no-normalize` to disable this.
+
 Both losses average per-sample relative errors. H1 includes the field and its
 first derivatives. It restores the known zero Dirichlet boundary and uses
 nonperiodic finite differences with spacing `1/(H+1)` and `1/(W+1)`. H1
@@ -118,8 +127,12 @@ requires at least two interior nodes per axis.
 ## Results and checkpoints
 
 - `run.json` records the configuration and global operator IDs in each split.
-- `best.pt` stores the weights and model configuration at the lowest validation loss.
-- `metrics.json` records epoch losses and the held-out test loss after reloading the best weights.
+- `best.pt` stores weights and configuration, including normalization statistics, at the lowest physical validation error for `--loss`.
+- `metrics.json` records the training objective (`train_objective`) and relative errors in physical units (`train_l2`, `train_h1`, `val_l2`, `val_h1`) each epoch. It includes `best_val_l2`, `best_val_h1`, `test_l2` and `test_h1` for the selected checkpoint. The original `train`, `val`, `best_val` and `test` fields track the selected physical metric.
+
+Use the saved `model_config` to reconstruct the model. For compatibility with
+older checkpoints, bare model constructors retain expansion 0.5, no
+normalization and inverse softplus when those options are omitted.
 
 ```python
 import json
@@ -186,8 +199,12 @@ The tensor channel order is **(a11, a22, a12)** with a21 = a12. The loader
 also accepts symmetric `a` arrays of shape `(C, H, W, 2, 2)`. The generator
 samples two independent scalar fields for the diagonal and sets
 `a12 = 0.8 * tanh(g) * sqrt(a11 * a22)` with a smooth Gaussian field `g`.
-The model uses positive diagonal outputs and a bounded correlation so the
-predicted matrices are positive definite.
+
+Inverse training defaults to `--output-activation identity`, which leaves
+predictions unconstrained. To enforce positive scalar predictions or positive
+definite matrices, use `--output-activation softplus`. This applies softplus
+to scalar or diagonal entries after undoing normalization and bounds the
+tensor correlation while allowing either sign for the off-diagonal entry.
 
 Both inverse losses compute one relative norm per operator. They weight
 the squared off-diagonal component twice to match the full matrix Frobenius

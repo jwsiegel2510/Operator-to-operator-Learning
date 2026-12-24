@@ -15,6 +15,25 @@ from utils.darcy_losses import coefficient_h1, coefficient_l2
 
 
 class TestFNOSetsInverse(unittest.TestCase):
+    @torch.no_grad()
+    def test_activation_is_applied_in_physical_units(self):
+        f, u = torch.randn(2, 2, 3, 1, 6, 8)
+        stats = {"f": {"mean": [0.0], "std": [1.0]}, "u": {"mean": [0.0], "std": [1.0]},
+                 "a": {"mean": [1.0, 2.0, -0.2], "std": [2.0, 3.0, 0.5]}}
+        model = FNOSetsInverse(n_modes=(4, 4), hidden_channels=4, encoder_layers=1,
+                               decoder_layers=1, coefficient_type="tensor",
+                               normalization=stats, output_activation="identity")
+        # Fix the standardized decoder output to -1 in every channel.
+        model.decoder.register_forward_hook(lambda module, inputs, output: -torch.ones_like(output))
+        raw = model(f, u)
+        torch.testing.assert_close(raw[0, :, 0, 0], torch.tensor([-1.0, -1.0, -0.7]))
+        model.output_activation = "softplus"
+        constrained = model(f, u)
+        torch.testing.assert_close(constrained[:, :2],
+                                   torch.nn.functional.softplus(raw[:, :2]) + 1e-6)
+        self.assertTrue((constrained[:, 0] * constrained[:, 1] > constrained[:, 2].square()).all())
+        self.assertTrue((constrained[:, 2] < 0).all())
+
     def test_prediction_grid_permutation_invariance_and_positivity(self):
         f, u = torch.randn(2, 2, 3, 1, 6, 8)
         for kind, channels in [("scalar", 1), ("tensor", 3)]:
@@ -83,9 +102,16 @@ class TestFNOSetsInverse(unittest.TestCase):
                     "--samples-per-operator", "2", "--hidden-channels", "4", "--n-modes", "2", "2",
                     "--encoder-layers", "1", "--decoder-layers", "1", "--device", "cpu",
                 ])
-                self.assertTrue(math.isfinite(train(args)["test"]))
+                self.assertEqual(args.output_activation, "identity")
+                if kind == "tensor":
+                    args.output_activation = "softplus"
+                metrics = train(args)
+                for name in ("test_l2", "test_h1", "best_val_l2", "best_val_h1"):
+                    self.assertTrue(math.isfinite(metrics[name]))
                 best = torch.load(output / "best.pt", weights_only=True)
                 model = FNOSetsInverse(**best["model_config"])
                 model.load_state_dict(best["model_state_dict"])
                 self.assertEqual(model.output_shape, (9, 9))
                 self.assertEqual(model.coefficient_type, kind)
+                self.assertEqual(model.output_activation, args.output_activation)
+                self.assertEqual(model.a_mean.shape, (model.coefficient_channels, 1, 1))

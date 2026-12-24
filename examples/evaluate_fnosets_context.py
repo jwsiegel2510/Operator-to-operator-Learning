@@ -38,7 +38,7 @@ def compare(model, query_features, target, matched, mismatched):
     """Compare predictions on identical queries, normalized by each target norm."""
     features = torch.cat((matched, mismatched))
     queries = torch.cat((query_features, query_features))
-    good, bad = model.decoder(torch.cat((features, queries), dim=1)).chunk(2)
+    good, bad = model.decode_query(features, queries).chunk(2)
     scale = target.flatten(1).norm(dim=1) + 1e-8
 
     def relative(field):
@@ -77,7 +77,7 @@ def evaluate(model, operators, splits, sizes, repeats, batch_size, device, seed,
             for i in splits[split]:
                 op = operators[i]
                 pairs = encode_pairs(model, op, batch_size, device)
-                queries = torch.cat([model.f_query_encoder(f[:, None].to(device))
+                queries = torch.cat([model.encode_query(f[:, None].to(device))
                                      for f in op.f.split(batch_size)])
                 targets = op.u[:, None].to(device)
                 # Only borrow from training, even on singleton validation/test splits.

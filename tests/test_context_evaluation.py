@@ -15,7 +15,10 @@ class TestContextEvaluation(unittest.TestCase):
     def setUp(self):
         torch.manual_seed(23)
         self.model = FNOSets(n_modes=(4, 4), hidden_channels=4,
-                             encoder_layers=1, decoder_layers=1).eval()
+                             encoder_layers=1, decoder_layers=1, normalization={
+                                 "f": {"mean": [3.0], "std": [2.0]},
+                                 "u": {"mean": [-1.0], "std": [0.25]},
+                             }).eval()
         self.ops = {i: DarcyOperator(torch.ones(9, 9), torch.randn(5, 6, 6), torch.randn(5, 6, 6))
                     for i in range(4)}
 
@@ -31,11 +34,11 @@ class TestContextEvaluation(unittest.TestCase):
         for source in (op, self.ops[1]):
             direct.append(self.model(source.f[indices, None], source.u[indices, None], query))
             pooled.append(encode_pairs(self.model, source, 2, "cpu")[indices].mean(1))
-        metrics = compare(self.model, self.model.f_query_encoder(query), target, *pooled)
+        metrics = compare(self.model, self.model.encode_query(query), target, *pooled)
         for i, prediction in enumerate(direct):
             torch.testing.assert_close(metrics[:, i].mean(), relative_l2(prediction, target))
         torch.testing.assert_close(metrics[:, 2], metrics[:, 1] - metrics[:, 0])
-        no_swap = compare(self.model, self.model.f_query_encoder(query), target, pooled[0], pooled[0])
+        no_swap = compare(self.model, self.model.encode_query(query), target, pooled[0], pooled[0])
         torch.testing.assert_close(no_swap[:, 2:], torch.zeros(5, 2))
 
     def test_repeated_queries_and_donors(self):
