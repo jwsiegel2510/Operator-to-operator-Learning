@@ -17,7 +17,9 @@
 # below are kept loose, especially for the higher modes at small n.
 
 import unittest
+from unittest.mock import patch
 import numpy as np
+from examples.data_gen import dirichlet_neumann as dtn
 from examples.data_gen import single_side_dirichlet_neumann_map
 from examples.data_gen import single_side_dirichlet_neumann_matrix
 from examples.data_gen.darcy_solver_2d import uniform_grid_solver_scalar, _uniform_grid_solver_scalar_batch
@@ -288,6 +290,33 @@ class TestDirichletNeumannMap(unittest.TestCase):
       single_side_dirichlet_neumann_matrix(5, 3, np.ones((5, 5)))
     with self.assertRaises(ValueError):
       single_side_dirichlet_neumann_matrix(5, 5, np.ones((5, 5)))
+
+  def test_fourier_products_keep_device_arrays_together(self):
+    """Catch NumPy multipliers applied to device FFTs even on CPU-only runners."""
+    class DeviceArray(np.ndarray):
+      def __rmul__(self, other):
+        if type(other) is np.ndarray:
+          raise TypeError("Mixed NumPy and device arrays")
+        return super().__rmul__(other)
+
+    n = 7
+    a = np.random.default_rng(0).uniform(0.5, 2, (n + 2, n + 2))
+    expected = dtn.prepare_a_symmetrically(a, n)
+    with patch.object(dtn._Backend, "zeros", lambda b, shape: np.zeros(shape).view(DeviceArray)), \
+         patch.object(dtn._Backend, "gather", lambda b, x, i, j: x[np.ix_(i, j)].view(DeviceArray)), \
+         patch.object(dtn, "_to_backend", lambda b, x: x.view(DeviceArray)):
+      np.testing.assert_array_equal(dtn.prepare_a_symmetrically(a, n), expected)
+
+  @unittest.skipUnless(dtn.gpu_available(), "requires CuPy and CUDA")
+  def test_cuda_batched_flux_and_matrix_match_cpu(self):
+    n = 8
+    a = np.ones((n + 2, n + 2), dtype=np.float32)
+    d = np.random.default_rng(0).normal(size=(3, n)).astype(np.float32)
+    expected = single_side_dirichlet_neumann_map(d, a, None, device="cpu")
+    flux = single_side_dirichlet_neumann_map(d, a, None, device="cuda")
+    matrix = single_side_dirichlet_neumann_matrix(n, n, a, device="cuda")
+    np.testing.assert_allclose(flux.get(), expected, rtol=1e-9, atol=1e-9)
+    np.testing.assert_allclose(d @ matrix.get().T, expected, rtol=1e-9, atol=1e-9)
 
   def test_batched_map_matches_the_column_loop(self):
     """A batch of boundary data is solved together, including an empty column."""

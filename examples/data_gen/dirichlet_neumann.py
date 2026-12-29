@@ -282,11 +282,14 @@ def prepare_a_symmetrically(a, n):
 
   y_quad[1:] = (-1.0j * bn * bn / (np.pi * np.pi * np.pi * ind[1:] * ind[1:] * ind[1:])) * (-1.0 + np.cos(2.0 * np.pi * ind[1:] / bn) + np.pi * ind[1:] * np.sin(2.0 * np.pi * ind[1:] / bn) / bn)
 
-  # Define the gather operation to more efficiently implement products.
+  # Keep the complex multipliers on the same device as the gathered FFTs.
+  # Broadcast 1D factors instead of building full NumPy grids on the host.
   row = _signed_frequencies(large_n) % an
   column = _signed_frequencies(large_n) % bn
-  def gather(transform):
-    return b.gather(transform, row, column)
+  x_factor = _to_backend(b, x_lin)[:, None]
+  def weighted_transform(transform, y_factor):
+    weights = x_factor * _to_backend(b, y_factor)[None, :]
+    return weights * b.gather(transform, row, column)
 
   # Introduce factors for implementing the linear decay of the tensor product factor.
   _, lin_fact = np.meshgrid(np.ones((an)), np.linspace(1.0, -1.0, bn, endpoint=False), indexing='ij')
@@ -297,13 +300,8 @@ def prepare_a_symmetrically(a, n):
   a_trans_prod = b.fft(extended_a * lin_fact)
 
   # Calculate the Fourier space products
-  x_comp, y_comp = np.meshgrid(x_lin, y_lin, indexing='ij')
-  fourier_out_one = x_comp * y_comp
-  fourier_out_one = fourier_out_one * gather(a_trans_prod)
-
-  x_comp, y_comp = np.meshgrid(x_lin, y_quad, indexing='ij')
-  fourier_out_two = x_comp * y_comp
-  fourier_out_two = fourier_out_two * gather(a_trans)
+  fourier_out_one = weighted_transform(a_trans_prod, y_lin)
+  fourier_out_two = weighted_transform(a_trans, y_quad)
 
   # Next, we must handle the boundary part of the a's.
   boundary_a = b.zeros((an, bn))
@@ -319,9 +317,7 @@ def prepare_a_symmetrically(a, n):
   a_trans_boundary = b.fft(boundary_a)
 
   # Calculate boundary Fourier space products
-  x_comp, y_comp = np.meshgrid(x_lin, y_jump, indexing='ij')
-  fourier_out_bdy = x_comp * y_comp
-  fourier_out_bdy = fourier_out_bdy * gather(a_trans_boundary)
+  fourier_out_bdy = weighted_transform(a_trans_boundary, y_jump)
 
   fourier_out = fourier_out_one + fourier_out_two + fourier_out_bdy
 
