@@ -5,6 +5,7 @@ from typing import NamedTuple
 
 import torch
 from torch.utils.data import Dataset
+from utils.darcy_run import Progress, load_statistics, write_json
 
 
 class DarcyOperator(NamedTuple):
@@ -69,36 +70,59 @@ def split_operators(operators, seed=0, val_fraction=0.1, test_fraction=0.1):
     return {"train": ids[n_val + n_test:], "val": ids[:n_val], "test": ids[n_val:n_val + n_test]}
 
 
-def fit_normalization(operators, train_ids, *, inverse=False):
+def fit_normalization(operators, train_ids, *, inverse=False, cache_path=None, progress=False):
     """Fit global sample statistics once, streaming the training operators in file order."""
-    ids = sorted(train_ids)
-
-    def statistics(field):
-        count = 0
-        mean = m2 = 0.0
-        for index in ids:
-            values = getattr(operators[index], field)
-            channels = values.size(0) if field == "a" and values.ndim == 3 else 1
-            # Merge per-operator moments in double precision. Each coefficient
-            # contributes once, regardless of how many pairs were generated.
-            values = values.reshape(channels, -1).double()
-            variance, local_mean = torch.var_mean(values, dim=1, correction=0)
-            n = values.size(1)
-            delta = local_mean - mean
-            total = count + n
-            mean = mean + delta * (n / total)
-            m2 = m2 + variance * n + delta.square() * (count * n / total)
-            count = total
-        if count < 2:
-            raise ValueError(f"Need at least two training values for {field}")
-        std = (m2 / (count - 1)).sqrt()
-        if not (torch.isfinite(mean).all() and torch.isfinite(std).all()):
-            raise ValueError(f"Nonfinite training statistics for {field}")
-        # A constant channel only needs centering.
-        return {"mean": mean.tolist(), "std": torch.where(std > 0, std, 1.0).tolist()}
-
     fields = ("f", "u", "a") if inverse else ("f", "u")
-    return {field: statistics(field) for field in fields}
+    return cached_statistics(operators, train_ids, fields, field_statistics, cache_path, progress)
+
+
+def field_statistics(operators, ids, field, progress):
+    count = 0
+    mean = m2 = 0.0
+    bar = Progress(f"Normalizing {field}", len(ids), progress)
+    for step, index in enumerate(ids, 1):
+        values = getattr(operators[index], field)
+        channels = values.size(0) if field == "a" and values.ndim == 3 else 1
+        # Merge per-operator moments in double precision. Each coefficient
+        # contributes once, regardless of how many pairs were generated.
+        values = values.reshape(channels, -1).double()
+        variance, local_mean = torch.var_mean(values, dim=1, correction=0)
+        n = values.size(1)
+        delta = local_mean - mean
+        total = count + n
+        mean = mean + delta * (n / total)
+        m2 = m2 + variance * n + delta.square() * (count * n / total)
+        count = total
+        bar.update(step)
+    if count < 2:
+        raise ValueError(f"Need at least two training values for {field}")
+    std = (m2 / (count - 1)).sqrt()
+    if not (torch.isfinite(mean).all() and torch.isfinite(std).all()):
+        raise ValueError(f"Nonfinite training statistics for {field}")
+    # A constant channel only needs centering.
+    return {"mean": mean.tolist(), "std": torch.where(std > 0, std, 1.0).tolist()}
+
+
+def cached_statistics(operators, train_ids, fields, compute, cache_path, progress):
+    ids = sorted(train_ids)
+    cached = {}
+    if cache_path is not None and ids:
+        a = operators[ids[0]].a
+        cached = load_statistics(cache_path, a.size(0) if a.ndim == 3 else 1)
+        hits = [field for field in fields if field in cached]
+        if hits:
+            print(f"Using cached training statistics for {', '.join(hits)}", flush=True)
+    for field in fields:
+        if field not in cached:
+            cached[field] = compute(operators, ids, field, progress)
+            if cache_path is not None:
+                try:
+                    cache_path.parent.mkdir(parents=True, exist_ok=True)
+                    write_json(cache_path, cached)
+                except OSError as error:
+                    print(f"Could not cache normalization at {cache_path}: {error}", flush=True)
+                    cache_path = None
+    return {field: cached[field] for field in fields}
 
 
 class DarcyDataset(Dataset):

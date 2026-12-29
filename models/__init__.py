@@ -1,1 +1,1 @@
-from .fnosets import FNOSets, FNOSetsInverse
+from .fnosets import FNOSets, FNOSetsCalderon, FNOSetsInverse
