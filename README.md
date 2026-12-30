@@ -5,6 +5,7 @@ a set of forcing–solution pairs from the same unknown operator. The coefficien
 `a` identifies the operator in the data and is never an input to the model.
 
 For single-side conductivity reconstruction, see [Run a Calderón experiment](#run-a-calderón-experiment).
+For trained models, see [Visualize test predictions](#visualize-test-predictions).
 
 ## Run a Darcy experiment
 
@@ -213,6 +214,39 @@ with torch.no_grad():
 ```
 
 Run the tests with `python -m unittest discover -s tests`.
+
+## Visualize test predictions
+
+Open [visualize_fnosets.ipynb](examples/visualize_fnosets.ipynb) in Colab.
+Set `run_dir` to the folder containing `run.json` and `best.pt`. If the original
+data path was temporary, set `data_dir` to a copy of the same chunk files.
+The notebook uses the saved normalization, test operator order and sampling
+seed for forward Darcy, inverse Darcy and all three Calderón approaches.
+Keep `metrics.json` alongside the checkpoint for history and depth curves.
+
+Run through **Inspect test examples** to compare ground truth, prediction
+and absolute error. Choose a global test operator ID and zero-based draw,
+or leave the ID at `-1` for random examples. Set `save_dir` to export figures
+to Drive. You can also call the helpers directly from the repository root.
+
+```python
+from utils.evaluation import EvaluationRun
+from utils.plotting import plot_prediction
+
+run = EvaluationRun("runs/darcy_l2", data_dir="darcy_data")
+index = run.index(run.test.operator_ids[0], draw=0)
+result = run.predict(index)
+print(result.l2, result.h1)
+fig = plot_prediction(result, show_inputs=True)
+fig.savefig("prediction.png", dpi=180, bbox_inches="tight")
+```
+
+The optional scan shows error histograms, a mean absolute error map and
+examples ranked by L2 or H1. Choose `full` to reproduce the logged test
+averages or `subset` for one draw per sampled operator. The optional mean-field
+baseline reads the training split. Context sweeps keep the same test query
+and use nested observations. Checkpoint comparisons reuse the first run's
+inputs and require matching dataset identities and a shared test operator.
 
 ## Inverse Darcy experiments
 
