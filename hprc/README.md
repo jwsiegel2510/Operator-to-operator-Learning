@@ -158,7 +158,43 @@ and [training recovery](../README.md#monitor-and-resume-training).
 
 Start in a fresh shell with the account and log settings from step 2 to
 avoid carrying over pilot overrides. These scripts **submit multiple jobs**.
-Run either one after measuring the pilot runtimes.
+Choose one after measuring the pilot runtimes.
+
+### Darcy at 128 × 128
+
+From the repository root on Grace, submit the generation array and both
+training jobs with one command.
+
+```bash
+bash hprc/experiments/darcy_benchmark_128.sh
+squeue -u "$USER"
+```
+
+This generates 1,000 smooth scalar operators with 20 pairs each and sets
+both `A_GRID` and `F_GRID` to 128. Four array tasks generate five chunks of
+50 operators each, with at most two tasks running together. The dataset
+takes about 2.5 GiB under `$SCRATCH/fnosets/datasets/darcy/benchmark-1000-128`.
+
+Once all four tasks succeed, the forward and inverse jobs can run concurrently.
+Each trains for three epochs with 128 channels, eight context pairs, batch
+size eight, and the pilot H1 and cosine settings. Each generation task and
+each training job has a two-hour limit. Use `GEN_TIME` and `TRAIN_TIME` to
+adjust them independently.
+
+Results go under `$SCRATCH/fnosets/runs/{forward,inverse}/benchmark-1000-128`.
+The final training log reports peak PyTorch GPU allocation in GiB and
+`metrics.json` records it as `peak_gpu_bytes`.
+
+If a training job runs out of GPU memory, retry just that model with a
+smaller batch and a fresh run tag. For example, to retry the forward model
+on the completed dataset, run
+
+```bash
+DATA_TAG=benchmark-1000-128 RUN_TAG=benchmark-1000-128-b4 \
+    BATCH_SIZE=4 CHANNELS=128 EPOCHS=3 sbatch --time=02:00:00 hprc/grace/train_forward.slurm
+```
+
+### Original 2,000-operator benchmarks
 
 ```bash
 bash hprc/experiments/darcy_benchmark.sh
@@ -171,8 +207,10 @@ jobs. Calderón submits six, covering all combinations of `lift`, `1d` and
 `matrix` with Gaussian and sine probes on the same conductivities. Each uses
 2,000 operators, 128 channels, 10 epochs and the remaining pilot settings.
 Training jobs can run concurrently. `GEN_ARRAY` controls only generation.
-`TRAIN_TIME` changes the training limit. For larger runs, also adjust the
-generation wall time in its Slurm file.
+`TRAIN_TIME` changes the training limit. For larger runs, set `GEN_TIME`
+for Darcy or adjust the generation wall time in the Calderón Slurm file.
+
+### Configuration overrides
 
 | Overrides | Purpose |
 | --- | --- |

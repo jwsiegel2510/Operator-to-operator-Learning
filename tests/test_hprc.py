@@ -28,7 +28,8 @@ class TestGraceJobs(unittest.TestCase):
             "module": "exit 0",
             "nvidia-smi": "exit 0",
             "python": 'printf "%s\\n" "$@" > "$SCRATCH/argv"',
-            "sbatch": 'echo "$APPROACH $PROBES $*" >> "$SCRATCH/jobs"\necho "123;grace"',
+            "sbatch": ('echo "$APPROACH $PROBES $*" >> "$SCRATCH/jobs"\n'
+                       'env > "$SCRATCH/$(basename "${!#}").env"\necho "123;grace"'),
         }.items():
             path = scripts / name
             path.write_text("#!/bin/bash\n" + command + "\n")
@@ -79,3 +80,29 @@ class TestGraceJobs(unittest.TestCase):
             if task == "calderon":
                 self.assertEqual({tuple(job.split()[:2]) for job in training},
                                  {(a, p) for a in ("lift", "1d", "matrix") for p in ("sine", "gaussian")})
+
+    def test_darcy_128_benchmark(self):
+        self.script("experiments/darcy_benchmark_128.sh")
+        generation, forward, inverse = (self.root / "jobs").read_text().splitlines()
+        self.assertIn("--array=0-3%2", generation)
+        self.assertIn("--time=02:00:00", generation)
+
+        def submitted_args(name, module):
+            # Replay each submitted job with the environment passed to sbatch.
+            env = (self.root / f"{name}.slurm.env").read_text().splitlines()
+            return self.args(name, module, **dict(line.split("=", 1) for line in env))
+
+        data = submitted_args("generate_darcy", data_generation_darcy)
+        self.assertEqual((data.a_grid, data.f_grid), (128, 128))
+        self.assertEqual((data.no_of_operators, data.no_of_examples, data.chunk_size), (1000, 20, 50))
+        tag = "benchmark-1000-128"
+        self.assertEqual(Path(data.output_dir), self.root / "fnosets/datasets/darcy" / tag)
+        for job, task, module in ((forward, "forward", train_fnosets_darcy),
+                                  (inverse, "inverse", train_fnosets_inverse_darcy)):
+            self.assertIn("--dependency=afterok:123 ", job)
+            self.assertIn("--kill-on-invalid-dep=yes", job)
+            cfg = submitted_args(f"train_{task}", module)
+            self.assertEqual(Path(cfg.data_dir), Path(data.output_dir))
+            self.assertEqual(Path(cfg.output_dir), self.root / "fnosets/runs" / task / tag)
+            self.assertEqual((cfg.epochs, cfg.hidden_channels, cfg.n_context, cfg.batch_size, cfg.loss),
+                             (3, 128, 8, 8, "h1"))

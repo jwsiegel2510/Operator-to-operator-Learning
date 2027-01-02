@@ -189,7 +189,7 @@ def train_operator(args, operators, dataset, *, dataset_factory, normalizer, mod
         u = normalization["u"]
         objective = partial(objective, boundary=-u["mean"][0] / u["std"][0])
     model = model.to(args.device)
-    if problem == "calderon" and torch.device(args.device).type == "cuda":
+    if torch.device(args.device).type == "cuda":
         torch.cuda.reset_peak_memory_stats(args.device)
     optimizer = AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     scheduler = None
@@ -298,8 +298,9 @@ def train_operator(args, operators, dataset, *, dataset_factory, normalizer, mod
         metrics["test_l2_by_depth"] = test["l2_by_depth"]
         metrics["test_seconds_per_sample"] = (monotonic() - test_start) / len(test_loader.dataset)
         metrics["trainable_parameters"] = params
-        if torch.device(args.device).type == "cuda":
-            metrics["peak_gpu_bytes"] = torch.cuda.max_memory_allocated(args.device)
+    if torch.device(args.device).type == "cuda":
+        metrics["peak_gpu_bytes"] = torch.cuda.max_memory_allocated(args.device)
+        print(f"Peak GPU memory allocated by PyTorch: {metrics['peak_gpu_bytes'] / 2**30:.2f} GiB")
     write_json(output_dir / "metrics.json", metrics)
     print(f"Best epoch {best['epoch']}, test relative L2={test['l2']:.6g} H1={test['h1']:.6g}")
     return metrics
