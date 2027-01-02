@@ -1,11 +1,12 @@
 """Operator-level splitting and sampling for data_generation_darcy.py chunks."""
 
-from pathlib import Path
 from typing import NamedTuple
 
 import torch
 from torch.utils.data import Dataset
+
 from utils.darcy_run import Progress, load_statistics, write_json
+from utils.generation import load_chunks
 
 
 class DarcyOperator(NamedTuple):
@@ -20,8 +21,7 @@ def load_darcy_chunks(data_dir, coefficient_type=None):
         raise ValueError("coefficient_type must be scalar or tensor")
     operators = {}
     grid = None
-    for path in sorted(Path(data_dir).glob("darcy_chunk_*.pt")):
-        chunk = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+    for path, chunk in load_chunks(data_dir, "darcy"):
         start, end = chunk["operator_start"], chunk["operator_end"]
         a, f, u = chunk["a"], chunk["f"], chunk["u"]
         # Keep generated scalar chunks unchanged. Also accept symmetric
@@ -51,8 +51,6 @@ def load_darcy_chunks(data_dir, coefficient_type=None):
             if index in operators:
                 raise ValueError(f"Overlapping operator ID {index} in {path}")
             operators[index] = DarcyOperator(a[local], f[local], u[local])
-    if not operators:
-        raise FileNotFoundError(f"No darcy_chunk_*.pt files found in {data_dir}")
     return operators
 
 

@@ -6,7 +6,7 @@ from functools import lru_cache
 
 import numpy as np
 
-def sample_gaussian_field(n, m, width=0.1, variance = 1.0):
+def sample_gaussian_field(n, m, width=0.1, variance=1.0, *, seed=None):
   """Samples from a Gaussian random field on a regular grid.
 
   args:
@@ -16,41 +16,44 @@ def sample_gaussian_field(n, m, width=0.1, variance = 1.0):
   returns:
     sample from the Gaussian field.
   """
-  _, _, samples = sample_gaussian_gp_fft(n, m, dx=1.0 / n, dy=1.0 / m, length_scale = (width, width), variance=variance)
+  _, _, samples = sample_gaussian_gp_fft(
+      n, m, dx=1.0 / n, dy=1.0 / m, length_scale=(width, width), variance=variance, seed=seed)
   return samples[0,:,:]
 
 def _next_power_of_two(n):
     return 1 if n <= 1 else 1 << (n - 1).bit_length()
 
 def sample_scalar_diffusion(n, m, width_smooth=0.2, width_rough=0.025, variance=0.5,
-                            spread=3.0, *, distribution="discontinuous"):
+                            spread=3.0, *, distribution="discontinuous", seed=None):
   """Sample a positive lognormal field or switch between two such fields.
 
   width_smooth and variance describe the zero-mean Gaussian fields before
   exponentiation. Only the discontinuous case uses the switching field
   (width_rough) and the two log offsets (+/- spread).
   """
+  rng = np.random.default_rng(seed)
   if distribution == "smooth":
-    return np.exp(sample_gaussian_field(n, m, width=width_smooth, variance=variance))
+    return np.exp(sample_gaussian_field(n, m, width=width_smooth, variance=variance, seed=rng))
   if distribution != "discontinuous":
     raise ValueError("distribution must be smooth or discontinuous")
 
   _, _, smooth = sample_gaussian_gp_fft(
       n, m, dx=1.0 / n, dy=1.0 / m, length_scale=(width_smooth, width_smooth),
-      variance=variance, n_samples=2)
+      variance=variance, n_samples=2, seed=rng)
   a_1, a_2 = smooth
-  a_choice = sample_gaussian_field(n, m, width=width_rough, variance = 1.0)
+  a_choice = sample_gaussian_field(n, m, width=width_rough, variance=1.0, seed=rng)
   return np.where(a_choice >= 0, np.exp(a_1 - spread), np.exp(a_2 + spread))
 
 def sample_tensor_diffusion(n, m, *, width_smooth=0.2, width_rough=0.025, variance=0.5,
-                            spread=3.0, distribution="discontinuous"):
+                            spread=3.0, distribution="discontinuous", seed=None):
   """Sample symmetric positive definite diffusion, ordered (a11, a22, a12)."""
-  params = dict(width_smooth=width_smooth, width_rough=width_rough, variance=variance,
+  rng = np.random.default_rng(seed)
+  params = dict(seed=rng, width_smooth=width_smooth, width_rough=width_rough, variance=variance,
                 spread=spread, distribution=distribution)
   a11 = sample_scalar_diffusion(n, m, **params)
   a22 = sample_scalar_diffusion(n, m, **params)
   # Bound the correlation away from +/-1 to keep the determinant positive.
-  correlation = 0.8 * np.tanh(sample_gaussian_field(n, m, width=width_smooth))
+  correlation = 0.8 * np.tanh(sample_gaussian_field(n, m, width=width_smooth, seed=rng))
   return np.stack((a11, a22, correlation * np.sqrt(a11 * a22)))
 
 

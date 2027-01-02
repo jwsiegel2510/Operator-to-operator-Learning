@@ -1,7 +1,6 @@
 """Single-side Calderón observation sampling and operator-level datasets."""
 
 import math
-from pathlib import Path
 from typing import NamedTuple, Optional
 
 import torch
@@ -9,6 +8,7 @@ from torch.utils.data import Dataset
 
 from utils.darcy_dataset import cached_statistics, field_statistics
 from utils.darcy_run import Progress
+from utils.generation import load_chunks
 
 
 def add_probe_arguments(parser, *, training=False):
@@ -64,12 +64,9 @@ def load_calderon_chunks(data_dir):
     """Read memory-mapped operator views and their common generation metadata."""
     operators = {}
     metadata = None
-    for path in sorted(Path(data_dir).glob("calderon_chunk_*.pt")):
-        chunk = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+    for path, chunk in load_chunks(data_dir, "calderon"):
         if metadata is None:
             metadata = chunk["metadata"]
-        if chunk["metadata"] != metadata:
-            raise ValueError(f"Inconsistent Calderón metadata in {path}")
         start, end = chunk["operator_start"], chunk["operator_end"]
         size, m = end - start, metadata["boundary_grid"]
         a = chunk["a"]
@@ -92,8 +89,6 @@ def load_calderon_chunks(data_dir):
                 operators[index] = CalderonOperator(a[local], d[local], n[local])
             else:
                 operators[index] = CalderonOperator(a[local], dtn=dtn[local])
-    if not operators:
-        raise FileNotFoundError(f"No calderon_chunk_*.pt files found in {data_dir}")
     if sorted(operators) != list(range(metadata["no_of_operators"])):
         raise ValueError("Incomplete Calderón dataset. Check for missing chunks.")
     return operators, metadata

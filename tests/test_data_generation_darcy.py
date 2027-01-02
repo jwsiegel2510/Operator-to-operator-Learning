@@ -1,6 +1,6 @@
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 
 import numpy as np
 import torch
@@ -50,7 +50,7 @@ class TestDarcyGeneration(unittest.TestCase):
                 a_variance=0.36, a_width=0.15, f_variance=9.0, f_length_scale=0.15,
                 output_dir=directory,
             )
-            draw_a.assert_called_once_with(9, 9, width=0.15, variance=0.36)
+            draw_a.assert_called_once_with(9, 9, width=0.15, variance=0.36, seed=ANY)
             self.assertEqual(draw_f.call_args.kwargs["variance"], 9.0)
             self.assertEqual(draw_f.call_args.kwargs["length_scale"], (0.15, 0.15))
             chunk = torch.load(path, weights_only=True)

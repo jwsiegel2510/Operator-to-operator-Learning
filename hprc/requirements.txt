@@ -1,0 +1,7 @@
+# Install CUDA PyTorch separately in setup_environment.sh.
+neuraloperator==2.0.0
+numpy==1.26.4
+scipy==1.14.1
+cupy-cuda12x==13.6.0
+filelock>=3.12
+matplotlib>=3.7

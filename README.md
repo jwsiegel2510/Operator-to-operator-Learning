@@ -6,6 +6,7 @@ a set of forcing–solution pairs from the same unknown operator. The coefficien
 
 For single-side conductivity reconstruction, see [Run a Calderón experiment](#run-a-calderón-experiment).
 For trained models, see [Visualize test predictions](#visualize-test-predictions).
+For Texas A&M Grace, see the [HPRC setup and Slurm jobs](hprc/README.md).
 
 ## Run a Darcy experiment
 
@@ -22,7 +23,7 @@ python -m examples.data_gen.data_generation_darcy \
 The [Colab notebook](examples/colab_fnosets_darcy.ipynb) starts with the
 smooth preset below. Rerun its settings and data preparation cells after
 changing a parameter. The notebook uses separate cache folders for each
-sampling configuration. Change `tag` for another draw with the same parameters.
+sampling configuration. Change `data_seed` for another draw with the same parameters.
 
 ```bash
 python -m examples.data_gen.data_generation_darcy \
@@ -79,6 +80,53 @@ for all options.
 
 For example, append `--scheduler cosine --min-lr 1e-6` to either training
 command. Each epoch's learning rate is recorded in `metrics.json`.
+
+## Reproduce, resume or parallelize data generation
+
+Both generators accept these options. The same commands work from a terminal
+or in Colab with a leading `!`.
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--seed` | 0 | Dataset seed, independent of the training split and context seed |
+| `--device` | `auto` | Choose CuPy when available, otherwise CPU. Use `cpu`, `cuda` or `cuda:0` to require a backend or visible GPU. |
+| `--resume` | Off | Check and reuse completed files and compute missing chunks |
+| `--num-shards` | 1 | Number of independent workers sharing one output directory |
+| `--shard-index` | 0 | Zero-based index of this worker |
+
+For a two-worker run, launch the following command on each worker, changing
+`--shard-index` from 0 to 1 on the second. On Grace, the [Slurm array](hprc/README.md)
+sets both worker options automatically. Each process uses one device.
+
+```bash
+python -m examples.data_gen.data_generation_darcy \
+    --coefficient-distribution smooth --no-of-operators 100 --no-of-examples 20 \
+    --chunk-size 10 --batch-size 20 --seed 7 --device cuda \
+    --num-shards 2 --shard-index 0 --output-dir darcy_seed7
+```
+
+The operator count is **global**. Worker 0 gets chunks 0, 2, 4, … and
+worker 1 gets 1, 3, 5, …. Use at most one worker per chunk. Use a common
+filesystem with working file locks and atomic renames. Each worker returns
+the paths assigned to it, including validated files on resume.
+
+The same seed and global operator ID reproduce the random inputs regardless
+of scheduling, chunk size or solver batch size. Darcy coefficients and
+forcings use independent random streams. Numerical solves can differ slightly
+between hardware and library versions. Keep the original chunks for exact
+training restarts.
+
+To recover from interruption, rerun with `--resume`. You can change the worker
+count, device or batch size. Keep the total, chunk size, seed, grid and
+distribution settings fixed. A generation JSON file records these settings.
+The generator checks existing file checksums, metadata, ranges, shapes, dtypes
+and finite values. It stops on a damaged file so you can inspect it and move
+it aside before retrying. Only complete chunks are published. An interrupted
+chunk is recomputed from its first operator.
+
+Training checks for missing or inconsistent chunks of new datasets. Earlier
+datasets remain readable, but generation cannot resume them without a matching
+manifest. Keep the generation JSON file alongside the chunks when copying them.
 
 ## Monitor and resume training
 
